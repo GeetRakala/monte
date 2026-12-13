@@ -1,4 +1,4 @@
-//! What the operator chose on the connection page, kept on this Mac only.
+//! What the operator chose at the introduction's connection step, kept on this Mac only.
 
 use std::fs;
 use std::path::PathBuf;

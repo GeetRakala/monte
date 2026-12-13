@@ -22,6 +22,8 @@ export const clickTradingBuilt = controlsEnabled && config.clickTrading === true
 export const backendLabel = config.backendLabel || window.location.host;
 
 const url = (path: string) => `${base}${path}`;
+/** Where an API path is fetched from: this origin, or the backend called directly. */
+export const apiUrl = url;
 
 export interface StreamHandlers {
   snapshot: (data: Snapshot) => void;

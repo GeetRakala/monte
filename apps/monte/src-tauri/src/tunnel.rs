@@ -284,7 +284,7 @@ impl Tunnel {
     }
 }
 
-fn ssh_program() -> String {
+pub(crate) fn ssh_program() -> String {
     // Overridable so the supervisor can be exercised without a real server.
     std::env::var("MONTE_SSH").unwrap_or_else(|_| "/usr/bin/ssh".into())
 }

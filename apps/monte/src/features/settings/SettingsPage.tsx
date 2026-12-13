@@ -13,6 +13,7 @@ import { RANGES } from "../strategy/PerformanceTab.tsx";
 import { preloadSounds } from "../../lib/sounds.ts";
 import { IDLE_DISARM_MS, armable, setArmed, trading } from "../../lib/clickTrading.ts";
 import { AppearanceSettings } from "./Appearance.tsx";
+import { showIntro } from "../onboarding/intro.ts";
 import "./settings.css";
 
 type Tab = "general" | "appearance" | "keyboard" | "views" | "desktop" | "connection";
@@ -63,6 +64,9 @@ export function SettingsPage({ onShortcuts }: { onShortcuts: () => void }) {
               </Row>
               <Row icon="sidebar" title="Folded navigation" detail={<>Only icons and status dots down the left. Also <KeyCombo keys="mod+b" /></>}>
                 <Toggle label="Folded navigation" checked={prefs.navCollapsed} onChange={on => setPref("navCollapsed", on)} />
+              </Row>
+              <Row icon="info" title="Introduction" detail="The five steps of the first start again: connection, controls, alerts and keys.">
+                <Button size="sm" variant="secondary" onClick={showIntro}>Show the introduction</Button>
               </Row>
               <Row icon="grip" title="Card order" detail="Cards you dragged into another order, on every page, go back to their own.">
                 <Button size="sm" variant="secondary" disabled={Object.keys(prefs.layouts).length === 0} onClick={() => { setPref("layouts", {}); toast("Cards back in their own order", "ok"); }}>Reset</Button>
