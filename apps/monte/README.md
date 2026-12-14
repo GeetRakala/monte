@@ -136,7 +136,7 @@ in the LiveViewer's own embedded faces, Inter and Roboto Mono
 - **Settings** (`g` `,`): every preference in one place (theme, sounds,
   notifications, single-key shortcuts, chart ranges, book depth, card
   order), and the backend and controls this console runs with.
-- **Appearance** (in Settings): dark, light or as the system is set; a
+- **Appearance** (in Settings): Dark by default, with Light and System as options. A
   list of themes, neutral and tinted, tried on by pointing at one; a custom
   theme from two colours (frame and accent) beside a small console drawn in
   it, moved where it would not read; bid/ask and gain/loss colours of
@@ -397,13 +397,12 @@ pass the backend's origin check with no change on the server.
   `~/Library/Application Support/foundation.monad.monte/settings.json`, never
   in the repository. Connection → Connection… (⇧⌘,) reopens that step, with
   the tunnel's state and ssh's last error; Settings → General shows the whole
-  introduction again. Skip and the steps sit in the top corners, Back and
-  the way on in the bottom ones. The wordmark is printed in large on the
-  first step, flies to the top centre for the others, and at the end flies
-  to its place in the console and settles there, while the glow of
-  characters on the floor of every step rises to fill the page and clears
-  to the console. Each step's picture is printed in the way the wordmark
-  is, then keeps a short loop. None of the motion with reduced motion.
+  introduction again. The modal contains keyboard focus and returns it on
+  close. Skip and Open monte share an exit animation, skipped with reduced
+  motion. The Controls step has a practice hold with no backend request.
+  Illustrations pause in hidden windows and respect reduced
+  motion. The console keeps a static glow and does not render it behind the
+  introduction. Strategy views, charts and instruments load on demand.
 - **Local origin.** The console is served on `http://127.0.0.1:18790` (another
   free port if that one is taken; preferences are kept per port). Requests
   whose Host is not that address, and connection changes posted from any

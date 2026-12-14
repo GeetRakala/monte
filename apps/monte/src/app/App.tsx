@@ -8,8 +8,8 @@ import * as f from "../lib/format.ts";
 import * as store from "../lib/store.ts";
 import { dataFrozen, onAlerts, onLayoutChange, setPref, state, strategyInstruments, useStore, useTopics } from "../lib/store.ts";
 import { OverviewPage } from "../features/overview/OverviewPage.tsx";
-import { StrategyPage, STRATEGY_TABS } from "../features/strategy/StrategyPage.tsx";
-import { MarketsPage, addPanels } from "../features/markets/MarketsPage.tsx";
+import { STRATEGY_TABS } from "../features/strategy/navigation.ts";
+import { addPanels } from "../features/markets/panels.ts";
 import { simulationPageName } from "../lib/simulations.ts";
 import { VIEWS, VIEW_KEYS, sortedStrategies } from "../features/strategies/model.tsx";
 import { ConnectionBanner, SideNav, TopBar } from "./Shell.tsx";
@@ -20,12 +20,15 @@ import { PendingWatcher, recheckControls } from "./controls.tsx";
 import { connectionActions } from "./connection.ts";
 import { setPageName, updateTabSignal } from "./tabSignal.ts";
 import { useUrlState } from "./urlState.ts";
-import { buildShortcuts, NARROW_RAIL } from "./shortcuts.ts";
+import { buildShortcuts } from "./shortcuts.ts";
+import { NARROW_RAIL, openSection } from "../features/strategy/openSection.ts";
 import { available, cancelPending, dispatch, type Scope, type Shortcut } from "./keys.ts";
 import { SequenceHint, ShortcutSheet } from "./ShortcutSheet.tsx";
 import { initSounds } from "../lib/sounds.ts";
 import { INTRO_EVENT, introNeeded, watchConnection } from "../features/onboarding/intro.ts";
 
+const StrategyPage = lazy(() => import("../features/strategy/StrategyPage.tsx").then(m => ({ default: m.StrategyPage })));
+const MarketsPage = lazy(() => import("../features/markets/MarketsPage.tsx").then(m => ({ default: m.MarketsPage })));
 const ShellGlow = lazy(() => import("./ShellGlow.tsx"));
 const Onboarding = lazy(() => import("../features/onboarding/Onboarding.tsx").then(m => ({ default: m.Onboarding })));
 
@@ -47,8 +50,6 @@ onLayoutChange(change => {
   if (change.kind === "cards") animateCards({ exits: change.exits });
   else animateLayout(document.querySelectorAll(".alert-list"), { exits: true });
 });
-
-
 
 /** Keeps the event stream, history and log in step with what is on screen. */
 function useBackend(route: Route) {
@@ -72,9 +73,10 @@ function useBackend(route: Route) {
     const stream = Object.assign(
       api.createStream({
         snapshot: data => {
-          store.applySnapshot(data);
-          if (data.strategies) explainModes();
-          sync();
+          if (store.applySnapshot(data)) {
+            explainModes();
+            sync();
+          }
         },
         log: store.applyLog,
         instruments: store.applyInstruments,
@@ -137,7 +139,7 @@ function useBackend(route: Route) {
       // History is fetched once per strategy and run, then kept current from the stream.
       const id = focusedRef.current;
       if (id && !state.logStatus.has(id)) void loadLog(id);
-      if (id && !state.history.has(id) && !historyLoading.has(id)) loadHistory(id);
+      if (id && (!state.history.has(id) || state.historyErrors.has(id))) void loadHistory(id);
     }, 1000);
     return () => clearInterval(timer);
   }, []);
@@ -147,15 +149,21 @@ const historyLoading = new Set<string>();
 async function loadHistory(id: string) {
   if (historyLoading.has(id)) return;
   historyLoading.add(id);
+  const session = state.sessions.get(id);
+  let failed = false;
   try {
-    const session = state.sessions.get(id);
     const history = await api.fetchHistory(id);
-    if (session === state.sessions.get(id) && (!history.session_id || !session || history.session_id === session)) store.setHistory(id, history);
-  } catch (error) {
-    console.warn(error);
+    if (session !== state.sessions.get(id)) return;
+    if (history.session_id && session && history.session_id !== session) throw new Error("History belongs to another run");
+    store.setHistory(id, history);
+  } catch {
+    if (session !== state.sessions.get(id)) return;
+    failed = true;
+    state.historyErrors.add(id);
+    store.invalidate("history");
   } finally {
-    // A failed fetch is retried after a pause, not every second.
-    setTimeout(() => historyLoading.delete(id), state.history.has(id) ? 0 : 10_000);
+    if (failed) window.setTimeout(() => historyLoading.delete(id), 10_000);
+    else historyLoading.delete(id);
   }
 }
 
@@ -219,6 +227,7 @@ function commands(toast: ToastFn, shortcuts: Shortcut[], scope: Scope): Command[
         icon: tab.value === "log" ? "log" : tab.value === "controls" ? "sliders" : tab.value === "orders" ? "orders" : "chart",
         shortcut: scope === "strategy" ? String(index + 1) : undefined,
         run: () => {
+          if (scope === "strategy") return openSection(tab.value);
           setPref("strategyTab", tab.value);
           navigate({ page: "strategy", id: current });
         },
@@ -390,17 +399,19 @@ function Console() {
       )}
       style={{ ["--rail-width" as string]: `${state.prefs.railWidth}px` }}
     >
-      <Suspense fallback={null}><ShellGlow light={state.prefs.theme === "light"} /></Suspense>
+      {intro == null ? <Suspense fallback={null}><ShellGlow light={state.prefs.theme === "light"} /></Suspense> : null}
       <SideNav route={route} />
       <div className="main">
         <TopBar onSearch={openMenu} />
         <div className="frame">
           <main className="frame__page">
-            {route.page === "overview" ? <OverviewPage /> : null}
-            {route.page === "strategy" ? <StrategyPage key={route.id} id={route.id} /> : null}
-            {route.page === "markets" ? <MarketsPage /> : null}
-            {route.page === "simulations" ? <Suspense fallback={null}>{route.id ? <SimulationPage key={route.id} id={route.id} /> : <SimulationsPage />}</Suspense> : null}
-            {route.page === "settings" ? <Suspense fallback={null}><SettingsPage onShortcuts={() => setSheetOpen(true)} /></Suspense> : null}
+            <Suspense fallback={<p role="status">Loading view…</p>}>
+              {route.page === "overview" ? <OverviewPage /> : null}
+              {route.page === "strategy" ? <StrategyPage key={route.id} id={route.id} /> : null}
+              {route.page === "markets" ? <MarketsPage /> : null}
+              {route.page === "simulations" ? (route.id ? <SimulationPage key={route.id} id={route.id} /> : <SimulationsPage />) : null}
+              {route.page === "settings" ? <SettingsPage onShortcuts={() => setSheetOpen(true)} /> : null}
+            </Suspense>
           </main>
           {railId ? <RightPanel id={railId} /> : null}
         </div>
