@@ -4,6 +4,7 @@
 // Updates are grouped by topic and flushed once per animation frame; a
 // component re-renders only when a topic it reads has changed (`useTopics`).
 
+import type { Access } from "./controlPolicy.ts";
 import { resolveMode, type ThemeMode } from "./appearance.ts";
 import { LEVELS, MARKET_VIEWS, MARKET_WINDOWS, PREFS_KEY, RAIL_WIDTH, STRATEGY_TABS, STRATEGY_VIEWS, TABLE_VIEWS, loadPrefs, validPrefs, type MarketView, type Prefs, type StrategyTab, type StrategyView, type TableView } from "./prefs.ts";
 import { BACKEND_KEY, recordHealth } from "./healthHistory.ts";
@@ -77,10 +78,13 @@ export interface ControlAction {
 
 /** A control the strategy accepted but has not yet shown in its status. */
 export type Pending = (
-  | { kind: "mode"; mode: string; from: string }
+  | { kind: "mode"; mode: string }
   | { kind: "limits"; reduce: number; shutdown: number }
 ) & {
   since: number;
+  session?: string;
+  after?: number;
+  unknown?: boolean;
   /** Records how it ended in the strategy's list of actions. */
   settle?: (outcome: ControlAction["outcome"], detail?: string) => void;
 };
@@ -136,8 +140,11 @@ export const state = {
   restarts: new Map<string, number>(),
   /** Controls on their way, by strategy: what was sent, so a Stop can overtake anything else. */
   inflight: new Map<string, ControlPayload>(),
-  /** Why the backend refuses every control, from its answer; null until it does. */
-  controlsRefused: null as ControlRefusal | null,
+  access: "unknown" as Access,
+  connectionEpoch: 0,
+  get controlsRefused(): ControlRefusal | null {
+    return this.access === "token" || this.access === "read-only" ? this.access : null;
+  },
   /** What this console sent to each strategy and how it went, newest first. */
   actions: new Map<string, ControlAction[]>(),
   prefs: foldRailWhenNarrow(validPrefs(loadPrefs())),
@@ -254,8 +261,12 @@ export function notConnected(): boolean {
 /** Moves the connection to `next`, remembering when it stopped or started being live. */
 function setConnection(next: ConnectionState, message: string, changes: Partial<typeof state.connection> = {}) {
   const wasLive = state.connection.state === "live";
-  // Prices stop where the data did; they are not drawn on as if still true.
-  if (wasLive && next !== "live") state.market.pause(now());
+  if (wasLive && next !== "live") {
+    // Prices stop where the data did; they are not drawn on as if still true.
+    state.market.pause(now());
+    state.connectionEpoch++;
+    if (!state.controlsRefused) state.access = "unknown";
+  }
   const sinceMs = wasLive !== (next === "live") ? Date.now() : state.connection.sinceMs;
   state.connection = { ...state.connection, ...changes, state: next, message, sinceMs };
 }
@@ -438,6 +449,9 @@ function noticeSession(strategy: Strategy) {
   const known = state.sessions.get(id);
   if (known && known !== session) {
     state.restarts.set(id, now());
+    state.inflight.delete(id);
+    state.pending.get(id)?.settle?.("unconfirmed", "strategy restarted");
+    state.pending.delete(id);
     // What the old process logged about its mode no longer describes the new one.
     state.modeChanges.delete(id);
   }
@@ -617,13 +631,6 @@ function appendHistory(strategy: Strategy) {
 export function setHistory(strategyId: string, history: History) {
   state.history.set(strategyId, { ...history, loadedAt: Date.now() });
   invalidate("history");
-}
-
-/** Replaces one strategy's status, e.g. with the one a control returned. */
-export function putStrategy(strategy: Strategy) {
-  state.strategies.set(strategy.strategy_id, { ...strategy, received_unix_ms: now() });
-  recomputeAlerts();
-  invalidate("strategies", "alerts");
 }
 
 /**
@@ -817,6 +824,10 @@ const ACTION_LIMIT = 12;
 export function startAction(strategyId: string, what: string, payload: ControlPayload): (outcome: ControlAction["outcome"], detail?: string) => void {
   const action: ControlAction = { at: Date.now(), what, outcome: "sending" };
   state.actions.set(strategyId, [action, ...(state.actions.get(strategyId) ?? [])].slice(0, ACTION_LIMIT));
+  // A Stop supersedes both the outstanding request and any previous watch.
+  const previous = state.pending.get(strategyId);
+  previous?.settle?.("unconfirmed", "superseded by Stop");
+  state.pending.delete(strategyId);
   state.inflight.set(strategyId, payload);
   invalidate("strategies");
   return (outcome, detail) => {
@@ -829,9 +840,9 @@ export function startAction(strategyId: string, what: string, payload: ControlPa
   };
 }
 
-export function setControlsRefused(refused: ControlRefusal | null) {
-  if (state.controlsRefused === refused) return;
-  state.controlsRefused = refused;
+export function setControlAccess(access: Access) {
+  if (state.access === access) return;
+  state.access = access;
   invalidate("strategies", "status");
 }
 
@@ -848,11 +859,13 @@ export function setPending(strategyId: string, pending: Pending | null) {
 
 /** Whether a strategy's status shows the change that is pending for it. */
 export function pendingDone(strategy: Strategy, pending: Pending): boolean {
+  if (pending.session !== strategy.session_id) return false;
+  if (pending.after != null && !(Number(strategy.received_unix_ms) > pending.after)) return false;
   if (pending.kind === "mode") {
     const mode = String(strategy.mode ?? "");
     return sameMode(mode, pending.mode);
   }
-  return Number(strategy.drawdown_reduce) === pending.reduce && Number(strategy.drawdown_shutdown) === pending.shutdown;
+  return f.finite(strategy.drawdown_reduce) === pending.reduce && f.finite(strategy.drawdown_shutdown) === pending.shutdown;
 }
 
 // ---------- derived values ----------

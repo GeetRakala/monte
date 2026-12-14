@@ -9,7 +9,9 @@
 mod drawer;
 mod native;
 mod server;
+mod probe;
 mod settings;
+mod ssh_config;
 mod tunnel;
 
 use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
@@ -23,7 +25,7 @@ use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 use native::{CONNECTION_ID, MAIN, OPEN_ID, Origin, STRATEGY_PREFIX, WATCH_ID};
-use server::{Assets, CONNECTION_PAGE, ControlToken, Native, Server, control_token_from_env};
+use server::{Assets, ControlToken, INTRO_EVENT, Native, Server, control_token_from_env};
 use settings::Settings;
 use tunnel::Tunnel;
 
@@ -134,7 +136,8 @@ fn main() {
             if id == CONNECTION_ID {
                 native::show_main(app, None);
                 if let Some(window) = app.get_webview_window(MAIN) {
-                    let _ = window.eval(format!("window.location.assign({CONNECTION_PAGE:?})"));
+                    // The introduction, at its connection step.
+                    let _ = window.eval(format!("window.dispatchEvent(new CustomEvent({INTRO_EVENT:?}, {{ detail: 1 }}))"));
                 }
             } else if id == OPEN_ID {
                 native::show_main(app, None);

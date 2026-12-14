@@ -34,8 +34,15 @@ const API_PATHS: [&str; 7] = [
 ];
 /// The one API path that changes anything: the only one given the control token.
 const CONTROL_PATH: &str = "/strategy-control";
+/// Where the introduction saves the SSH host and port.
 pub const CONNECTION_PAGE: &str = "/__desktop/connection";
+/// The event the console opens its introduction on; `detail` is the step.
+pub const INTRO_EVENT: &str = "monte:intro";
 const STATUS_PATH: &str = "/__desktop/status";
+/// The aliases of `~/.ssh/config`, the likeliest first, for the connection step.
+const SSH_HOSTS_PATH: &str = "/__desktop/ssh-hosts";
+/// Whether one host has the backend: asked by the operator, one host a request.
+const PROBE_PATH: &str = "/__desktop/ssh-probe";
 const NATIVE_PATHS: [&str; 7] = [
     "/__desktop/notify",
     "/__desktop/signal",
@@ -220,6 +227,23 @@ impl Server {
                     "",
                 )
             }
+            ("GET", SSH_HOSTS_PATH) => {
+                // The remote port the operator has in the form, to rank the hosts that forward it.
+                let port = request
+                    .target
+                    .split_once('?')
+                    .and_then(|(_, query)| query.split('&').find_map(|pair| pair.strip_prefix("port=")))
+                    .and_then(|port| port.parse().ok())
+                    .unwrap_or(self.tunnel.settings().remote_port);
+                let body = json!(crate::ssh_config::ssh_hosts(port));
+                respond(
+                    &mut client,
+                    "200 OK",
+                    "application/json",
+                    body.to_string().as_bytes(),
+                    "",
+                )
+            }
             ("GET", STATUS_PATH) => {
                 let body = json!({ "status": self.tunnel.status(), "settings": self.tunnel.settings(), "direct": self.tunnel.is_direct() });
                 respond(
@@ -230,24 +254,11 @@ impl Server {
                     "",
                 )
             }
-            ("GET", CONNECTION_PAGE) => respond(
-                &mut client,
-                "200 OK",
-                "text/html; charset=utf-8",
-                include_str!("connection.html").as_bytes(),
-                "",
-            ),
             ("POST", CONNECTION_PAGE) => self.save_connection(&mut client, &request, rest),
+            ("POST", PROBE_PATH) => self.probe_host(&mut client, &request, rest),
             ("POST", _) if NATIVE_PATHS.contains(&path) => {
                 self.native_call(&mut client, &request, path, rest)
             }
-            ("GET", "/") if self.needs_connection() => respond(
-                &mut client,
-                "303 See Other",
-                "text/plain",
-                b"",
-                &format!("Location: {CONNECTION_PAGE}\r\n"),
-            ),
             ("GET", _) => self.asset(&mut client, path),
             _ => respond(
                 &mut client,
@@ -272,10 +283,6 @@ impl Server {
             origin == format!("http://127.0.0.1:{}", self.port)
                 || origin == format!("http://localhost:{}", self.port)
         })
-    }
-
-    fn needs_connection(&self) -> bool {
-        !self.tunnel.is_direct() && self.tunnel.settings().ssh_host.is_empty()
     }
 
     /// Passes the request through, Host and Origin unchanged, and streams the
@@ -496,6 +503,22 @@ impl Server {
                 "",
             ),
         }
+    }
+
+    /// Asks one host whether the backend is behind it. Posted from this app's
+    /// own page only, as a connection change is: it makes ssh log in.
+    fn probe_host(&self, client: &mut TcpStream, request: &Request, body: Vec<u8>) -> io::Result<()> {
+        let Some(body) = self.own_body(client, request, body, MAX_FORM)? else {
+            return Ok(());
+        };
+        let form = parse_form(&String::from_utf8_lossy(&body));
+        let host = form.get("host").map(|h| h.trim().to_string()).unwrap_or_default();
+        let port = form.get("port").and_then(|p| p.trim().parse::<u16>().ok()).filter(|p| *p > 0);
+        let (Some(port), true) = (port, valid_host(&host)) else {
+            return respond(client, "422 Unprocessable Content", "text/plain", b"a host and a port are needed", "");
+        };
+        let body = json!(crate::probe::probe(&host, port));
+        respond(client, "200 OK", "application/json", body.to_string().as_bytes(), "")
     }
 
     fn save_connection(

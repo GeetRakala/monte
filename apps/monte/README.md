@@ -197,8 +197,9 @@ in the LiveViewer's own embedded faces, Inter and Roboto Mono
   overtake another change (but not a Stop already sent). A hold-to-confirm
   button shows its check only once the backend took the change.
 - **The data is old**: while the data is frozen, or the strategy's own
-  status is not current, only Stop and Reduce are left: both only lower
-  risk. Every confirmation
+  status is not current, only Stop remains available. Reduce can resume
+  trading from Stopped. Confirmation rechecks the session, mode, connection,
+  limits and immediate effect before sending. Every confirmation
   says how old the status it is based on is, and new drawdown limits at or
   below the current drawdown are flagged as acting the moment they apply.
   The Controls tab lists what this console sent and how each one ended.
@@ -214,8 +215,8 @@ in the LiveViewer's own embedded faces, Inter and Roboto Mono
   backend rather than "All clear", and totals show "—".
   A drawdown limit of 0 is off, as the bot treats it.
 - **The backend is read-only, or wants a control token**: the console asks
-  once at start and, if the backend refuses controls, shows them disabled
-  and says why.
+  on connection and recovery, retrying an inconclusive or refused check
+  every 15 seconds. Only Stop is available during an inconclusive check.
 - **A feed has not been seeded yet** (just after a start): a warning, not a
   critical; the strategy does not quote on it until its first snapshot.
 - **A control is accepted but not yet applied**: the mode shows where it is
@@ -374,11 +375,29 @@ pass the backend's origin check with no change on the server.
   after 1, 2, 5, 10 and then every 30 seconds if it drops. ssh runs with
   `BatchMode=yes`: the key must load without a prompt and the host key must
   already be known, so run `ssh <liveviewer-host>` once in a terminal first.
-- **Connection page.** The first launch asks for the SSH host (an alias from
-  `~/.ssh/config`) and the backend port on that host. They are saved in
+- **Introduction.** The first launch opens five short steps: a welcome, the
+  connection, what controls can do and how Stop is held, notifications and
+  sounds, and the keys that matter. The connection step asks for the SSH host
+  and the backend port on that host. It offers the aliases of `~/.ssh/config`
+  (read only, nothing is connected to until you choose), the one that already
+  forwards the backend's port first and filled in, and takes `user@machine`
+  too. "Find the backend" asks each of those hosts, when you press it, whether
+  the backend answers there on that port (ssh's own `-W` forwarding: nothing
+  runs on the server and no local port opens), and fills in the one that has
+  it. It shows the tunnel, the backend and the data coming up one by one, and
+  when ssh fails it says what to do (an unknown host key, a key not loaded, a
+  name ssh does not know, a VPN to connect), with the command to copy. It is
+  the one step that waits for a connection. Host and port are saved in
   `~/Library/Application Support/foundation.monad.monte/settings.json`, never
-  in the repository. Connection → Connection… (⇧⌘,) reopens the page, with
-  the tunnel's state and ssh's last error.
+  in the repository. Connection → Connection… (⇧⌘,) reopens that step, with
+  the tunnel's state and ssh's last error; Settings → General shows the whole
+  introduction again. Skip and the steps sit in the top corners, Back and
+  the way on in the bottom ones. The wordmark is printed in large on the
+  first step, flies to the top centre for the others, and at the end flies
+  to its place in the console and settles there, while the glow of
+  characters on the floor of every step rises to fill the page and clears
+  to the console. Each step's picture is printed in the way the wordmark
+  is, then keeps a short loop. None of the motion with reduced motion.
 - **Local origin.** The console is served on `http://127.0.0.1:18790` (another
   free port if that one is taken; preferences are kept per port). Requests
   whose Host is not that address, and connection changes posted from any
@@ -402,7 +421,7 @@ What the app adds to the console:
 - **Menu bar item and Dock badge.** The item shows the open alert count with
   the worst severity's colour, and nothing while all is well. Its menu lists
   each strategy with its state and PnL (choosing one opens it), the tunnel's
-  state and the connection page. The Dock icon carries the open alert count.
+  state and the connection step. The Dock icon carries the open alert count.
 - **Closing the window hides it.** monte keeps the tunnel, the stream and the
   alerts running from the menu bar until it is quit (⌘Q or Quit monte). The
   page runs unthrottled while hidden, so alerts keep their timing.

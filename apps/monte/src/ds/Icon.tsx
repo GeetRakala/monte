@@ -51,6 +51,11 @@ const PATHS = {
 
 export type IconName = keyof typeof PATHS;
 
+/** An icon's outline on its 24 grid, for drawing it elsewhere (a canvas). */
+export function iconPath(name: IconName): string {
+  return PATHS[name];
+}
+
 export interface IconProps {
   name: IconName;
   size?: number;

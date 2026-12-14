@@ -2,7 +2,7 @@ import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } fro
 import { CommandMenu, ConfirmProvider, ToastProvider, TooltipLayer, animateCards, animateLayout, cx, useToast, type Command, type ToastFn } from "../ds/index.ts";
 import * as api from "../lib/api.ts";
 import { applyAppearance, resolveMode } from "../lib/appearance.ts";
-import { isDesktop } from "../lib/desktop.ts";
+import { isDesktop, isSecondaryWindow } from "../lib/desktop.ts";
 import * as f from "../lib/format.ts";
 import * as store from "../lib/store.ts";
 import { dataFrozen, onAlerts, onLayoutChange, setPref, state, strategyInstruments, useStore, useTopics } from "../lib/store.ts";
@@ -23,6 +23,10 @@ import { buildShortcuts, NARROW_RAIL } from "./shortcuts.ts";
 import { available, cancelPending, dispatch, type Scope, type Shortcut } from "./keys.ts";
 import { SequenceHint, ShortcutSheet } from "./ShortcutSheet.tsx";
 import { initSounds } from "../lib/sounds.ts";
+import { INTRO_EVENT, introNeeded } from "../features/onboarding/intro.ts";
+
+const ShellGlow = lazy(() => import("./ShellGlow.tsx"));
+const Onboarding = lazy(() => import("../features/onboarding/Onboarding.tsx").then(m => ({ default: m.Onboarding })));
 
 // Pages that are not on screen when the console opens load when first shown:
 // the drawer and the watch window are windows of their own, Settings is rare.
@@ -92,13 +96,14 @@ function useBackend(route: Route) {
 
   useEffect(() => initSounds(), []);
 
-  // Whether the backend takes controls: asked at start, and again every 15 s
-  // while it refuses, so a fixed token or a restart is picked up unasked.
+  // Probe again after every recovery, including first startup without a tunnel.
+  const live = useStore(() => store.dataLive() ? state.connectionEpoch + 1 : 0);
   useEffect(() => {
+    if (!live) return;
     void recheckControls();
-    const timer = window.setInterval(() => { if (store.state.controlsRefused) void recheckControls(); }, 15_000);
+    const timer = window.setInterval(() => { if (state.access !== "available") void recheckControls(); }, 15_000);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [live]);
 
   useEffect(() => {
     stream.sync();
@@ -339,6 +344,8 @@ function Console() {
   const scope: Scope = route.page;
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      // The introduction has its own keys and nothing behind it answers.
+      if (document.querySelector(".onboarding")) return;
       const overlay = menuOpen || sheetOpen || document.querySelector(".ds-scrim, .ds-popover") != null;
       if (dispatch(event, shortcuts, { scope: routeRef.current.page, characterKeys: state.prefs.characterKeys, overlay })) return;
       // Esc in a field leaves the field, so the page's keys work again.
@@ -352,6 +359,19 @@ function Console() {
       window.removeEventListener("blur", onBlur);
     };
   }, [menuOpen, sheetOpen, shortcuts]);
+
+  // The introduction: by itself on the desktop app's first start (or with no
+  // server chosen), and from Settings. Never in the secondary windows.
+  const [intro, setIntro] = useState<number | null>(null);
+  useEffect(() => {
+    if (route.page === "drawer" || route.page === "watch" || isSecondaryWindow) return;
+    let alive = true;
+    void introNeeded().then(step => { if (alive && step != null) setIntro(step); });
+    const reopen = (event: Event) => setIntro(typeof (event as CustomEvent).detail === "number" ? (event as CustomEvent).detail : 0);
+    window.addEventListener(INTRO_EVENT, reopen);
+    return () => { alive = false; window.removeEventListener(INTRO_EVENT, reopen); };
+  }, []);
+  const closeIntro = useCallback(() => setIntro(null), []);
 
   // Only what the frame itself shows: each page and panel follows its own data.
   const frozen = useStore(dataFrozen);
@@ -384,6 +404,7 @@ function Console() {
       )}
       style={{ ["--rail-width" as string]: `${state.prefs.railWidth}px` }}
     >
+      <Suspense fallback={null}><ShellGlow light={state.prefs.theme === "light"} /></Suspense>
       <SideNav route={route} />
       <div className="main">
         <TopBar onSearch={openMenu} />
@@ -404,6 +425,7 @@ function Console() {
       {menuOpen ? <CommandMenu commands={commands(toast, shortcuts, scope)} onClose={() => setMenuOpen(false)} /> : null}
       {sheetOpen ? <ShortcutSheet shortcuts={shortcuts} scope={scope} onClose={() => setSheetOpen(false)} /> : null}
       <SequenceHint shortcuts={shortcuts} scope={scope} />
+      {intro != null ? <Suspense fallback={null}><Onboarding startAt={intro} onDone={closeIntro} /></Suspense> : null}
     </div>
   );
 }
