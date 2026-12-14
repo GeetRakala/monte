@@ -1,99 +1,62 @@
 // When the introduction opens, kept apart from it so the console loads the
 // introduction itself only when it is shown.
 
-import { isDesktop, generation } from "../../lib/desktop.ts";
-import { state } from "../../lib/store.ts";
+import type { Route } from "../../app/router.ts";
+import type { DesktopStatus } from "../connection/desktop.ts";
+import type { Prefs } from "../../lib/prefs.ts";
 
-/** What the desktop app says of its tunnel (`/__desktop/status`). */
-export interface DesktopStatus {
-  generation: number;
-  status: { phase: string; host: string; detail: string; retryIn?: number | null };
-  settings: { sshHost: string; remotePort: number };
-  direct: boolean;
+export type IntroKey = "introDone" | "tunnelIntroDone";
+export type IntroScreen = "checking" | number | null;
+
+/** Only the main desktop window needs a decision from the local server.
+ * A saved Settings destination must reload directly into its editor. */
+export function initialIntro(route: Route, desktop: boolean, secondary: boolean): IntroScreen {
+  if (secondary || route.page === "drawer" || route.page === "watch") return null;
+  const resume = readResumeStep();
+  if (resume !== null) return resume;
+  if (!desktop || (route.page === "settings" && route.tab === "connection")) return null;
+  return "checking";
 }
 
-export async function desktopStatus(): Promise<DesktopStatus | null> {
-  try {
-    const response = await fetch("/__desktop/status", { cache: "no-store", signal: AbortSignal.timeout(5000) });
-    return response.ok ? await response.json() : null;
-  } catch {
-    return null;
-  }
+/** Direct and SSH launches share preferences, but each has its own first start. */
+export function desktopIntro(
+  desktop: DesktopStatus, prefs: Pick<Prefs, IntroKey>,
+) {
+  const key: IntroKey = desktop.direct ? "introDone" : "tunnelIntroDone";
+  if (!prefs[key]) return { key, step: 0 };
+  return { key, step: desktop.status.phase.toLowerCase() === "unset" ? 1 : null };
 }
 
-/**
- * Whether the introduction opens by itself at this start, and at which step:
- * the desktop app's first start from the top, and any later start with no
- * server chosen at the connection step. The browser console opens it only
- * from Settings.
- */
-export async function introNeeded(): Promise<number | null> {
-  if (!isDesktop) return null;
-  if (resumeConnection) return 1;
-  if (!state.prefs.introDone) return 0;
-  const desktop = await desktopStatus();
-  return desktop?.status.phase.toLowerCase() === "unset" ? 1 : null;
+const INTRO_EVENT = "monte:intro";
+
+/** The native Connection menu still sends the original Connect step number.
+ * Only the explicit introduction action in General should replay the tour. */
+export function listenForSetup(open: (target: "connection" | "introduction") => void) {
+  const receive = (event: Event) => open((event as CustomEvent).detail === 1 ? "connection" : "introduction");
+  window.addEventListener(INTRO_EVENT, receive);
+  return () => window.removeEventListener(INTRO_EVENT, receive);
 }
-
-/** A host from ~/.ssh/config, as the desktop app reads it. */
-export interface SshHost {
-  alias: string;
-  hostName: string | null;
-  user: string | null;
-  /** Its block already forwards a local port to the viewer's port. */
-  forwardsViewer: boolean;
-}
-
-/** The aliases of ~/.ssh/config, the likeliest first; none outside the desktop app. */
-export async function sshHosts(port: number): Promise<SshHost[]> {
-  try {
-    const response = await fetch(`/__desktop/ssh-hosts?port=${port}`, { cache: "no-store", signal: AbortSignal.timeout(5000) });
-    return response.ok ? await response.json() : [];
-  } catch {
-    return [];
-  }
-}
-
-export type Found = "backend" | "noBackend" | "unreachable";
-
-/** Asks one host whether the backend answers behind it on `port` (ssh logs in). */
-export async function probeHost(host: string, port: string): Promise<{ found: Found; detail: string }> {
-  try {
-    const response = await fetch("/__desktop/ssh-probe", { method: "POST", body: new URLSearchParams({ host, port }) });
-    if (!response.ok) return { found: "unreachable", detail: await response.text() };
-    return await response.json();
-  } catch (failure) {
-    return { found: "unreachable", detail: (failure as Error).message };
-  }
-}
-
-export const INTRO_EVENT = "monte:intro";
 
 /** Asks the console to show the introduction again (from Settings). */
 export function showIntro() {
   window.dispatchEvent(new Event(INTRO_EVENT));
 }
 
-// Consume once per document, including a double mount in development.
-const resumeConnection = (() => {
-  if (!isDesktop) return false;
-  try {
-    const resume = sessionStorage.getItem("monte.connect") === "1";
-    sessionStorage.removeItem("monte.connect");
-    return resume;
-  } catch { return false; }
-})();
+// Record the active introduction before any save or generation change can
+// reload the page. A new generation must verify its own connection before
+// proceeding, even if the previous one had already reached the later steps.
+const RESUME_KEY = "monte.connect";
 
-export function watchConnection() {
-  if (!isDesktop) return;
-  let alive = true;
-  let timer: number;
-  async function check() {
-    const current = await desktopStatus();
-    if (!alive) return;
-    if (current && Number.isInteger(current.generation) && String(current.generation) !== generation) location.reload();
-    else timer = window.setTimeout(check, 3000);
-  }
-  void check();
-  return () => { alive = false; window.clearTimeout(timer); };
+export function rememberIntro(step: number | null) {
+  try {
+    if (step === null) sessionStorage.removeItem(RESUME_KEY);
+    else sessionStorage.setItem(RESUME_KEY, step === 0 ? "0" : "1");
+  } catch { /* The desktop startup check still runs without storage. */ }
+}
+
+function readResumeStep() {
+  try {
+    const saved = sessionStorage.getItem(RESUME_KEY);
+    return saved === "1" ? 1 : saved === "0" ? 0 : null;
+  } catch { return null; }
 }

@@ -16,6 +16,8 @@ import { notificationDetail, toggleNotifications } from "../../app/notifications
 import { alerts, controls, keys } from "./scenes.ts";
 import { Card, Item, Scene, SceneDelay, Step, type HeadingRef } from "./Step.tsx";
 import { Connect } from "./Connect.tsx";
+import { rememberIntro, type IntroKey } from "./intro.ts";
+import { useIntroDialog } from "./IntroCover.tsx";
 import { GLYPH_PATH, REST_PATH, printIn } from "../../app/BrandMark.tsx";
 import type { IconName } from "../../ds/Icon.tsx";
 import GradientASCII, { GLOW_COLORS } from "../../ds/Backdrop.tsx";
@@ -32,7 +34,12 @@ const HERO_WIDTH = 150;
 const TOP_HEIGHT = 18;
 const MARK_RATIO = 1024 / 242;
 
-export function Onboarding({ startAt = 0, onDone }: { startAt?: number; onDone: () => void }) {
+export function Onboarding({ startAt = 0, doneKey, onReveal, onDone }: {
+  startAt?: number;
+  doneKey: IntroKey | null;
+  onReveal: () => void;
+  onDone: () => void;
+}) {
   const [step, setStep] = useState(startAt);
   const [linked, setLinked] = useState(!isDesktop);
   const [leaving, setLeaving] = useState(false);
@@ -42,10 +49,11 @@ export function Onboarding({ startAt = 0, onDone }: { startAt?: number; onDone: 
   const hero = useRef<HTMLDivElement>(null);
   const top = useRef<HTMLSpanElement>(null);
   const logo = useRef<HTMLDivElement>(null);
-  const root = useRef<HTMLDialogElement>(null);
+  const root = useIntroDialog();
   const last = STEPS.length - 1;
   // The connection step holds until there is one; every other can be passed.
   const blocked = step === 1 && !linked;
+  const canClose = linked || (doneKey !== null && state.prefs[doneKey]);
 
   const [dir, setDir] = useState(1);
   const go = (to: number) => {
@@ -54,22 +62,16 @@ export function Onboarding({ startAt = 0, onDone }: { startAt?: number; onDone: 
     setStep(to);
   };
   const finish = () => {
-    if (leaving || (!linked && !state.prefs.introDone)) return;
-    if (linked) setPref("introDone", true);
+    if (leaving || !canClose) return;
+    if (linked && doneKey) setPref(doneKey, true);
     if (reducedMotion()) onDone();
-    else setLeaving(true);
+    else {
+      onReveal();
+      setLeaving(true);
+    }
   };
 
-  // Make the rest of the console inert, including portalled menus.
-  useLayoutEffect(() => {
-    const dialog = root.current!;
-    const previous = document.activeElement;
-    dialog.showModal();
-    return () => {
-      dialog.close();
-      if (previous instanceof HTMLElement && previous.isConnected) previous.focus({ preventScroll: true });
-    };
-  }, []);
+  useLayoutEffect(() => rememberIntro(step), [step]);
 
   const live = useStore(dataLive);
   useEffect(() => {
@@ -191,14 +193,14 @@ export function Onboarding({ startAt = 0, onDone }: { startAt?: number; onDone: 
       ref={root}
       style={{ "--intro-exit": `${OPEN_MS}ms` } as React.CSSProperties}
       onCancel={event => event.preventDefault()}
-      className={cx("onboarding", isDesktop && "onboarding--desktop", leaving && "is-leaving")}
+      className={cx("intro-surface", "onboarding", isDesktop && "onboarding--desktop", leaving && "is-leaving")}
       aria-labelledby="onboarding-title"
     >
       {still ? null : <Floor rising={leaving} light={theme === "light"} />}
       {/* The window moves by this bar, as by the console's title bar it covers. */}
       <header className="onboarding__top" data-tauri-drag-region="">
         <span className="onboarding__corner">
-          {step < last && (linked || state.prefs.introDone) ? <Button variant="ghost" size="sm" onClick={finish}>{linked ? "Skip" : "Close"}</Button> : null}
+          {step < last && canClose ? <Button variant="ghost" size="sm" onClick={finish}>{linked ? "Skip" : "Close"}</Button> : null}
         </span>
         <span ref={top} className="onboarding__top-slot" style={{ width: TOP_HEIGHT * MARK_RATIO, height: TOP_HEIGHT }} aria-hidden="true" />
         <Progress step={step} />

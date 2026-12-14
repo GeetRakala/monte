@@ -17,7 +17,7 @@ import { toggleNotifications } from "./notifications.ts";
 import { RightPanel } from "../features/strategy/StrategyRail.tsx";
 import { navigate, useRoute, type Route } from "./router.ts";
 import { PendingWatcher, recheckControls } from "./controls.tsx";
-import { connectionActions } from "./connection.ts";
+import { connectionActions, openConnectionSettings } from "./connection.ts";
 import { setPageName, updateTabSignal } from "./tabSignal.ts";
 import { useUrlState } from "./urlState.ts";
 import { buildShortcuts } from "./shortcuts.ts";
@@ -25,7 +25,9 @@ import { NARROW_RAIL, openSection } from "../features/strategy/openSection.ts";
 import { available, cancelPending, dispatch, type Scope, type Shortcut } from "./keys.ts";
 import { SequenceHint, ShortcutSheet } from "./ShortcutSheet.tsx";
 import { initSounds } from "../lib/sounds.ts";
-import { INTRO_EVENT, introNeeded, watchConnection } from "../features/onboarding/intro.ts";
+import { desktopIntro, initialIntro, listenForSetup, rememberIntro, type IntroKey } from "../features/onboarding/intro.ts";
+import { IntroCover } from "../features/onboarding/IntroCover.tsx";
+import { watchConnection } from "../features/connection/desktop.ts";
 
 const StrategyPage = lazy(() => import("../features/strategy/StrategyPage.tsx").then(m => ({ default: m.StrategyPage })));
 const MarketsPage = lazy(() => import("../features/markets/MarketsPage.tsx").then(m => ({ default: m.MarketsPage })));
@@ -287,6 +289,11 @@ function commands(toast: ToastFn, shortcuts: Shortcut[], scope: Scope): Command[
 
 function Console() {
   const route = useRoute();
+  const [intro, setIntro] = useState(() => initialIntro(route, isDesktop, isSecondaryWindow));
+  const [introKey, setIntroKey] = useState<IntroKey | null>(isDesktop ? null : "introDone");
+  // Cold starts need no console until the exit animation measures its wordmark.
+  // Replaying from Settings keeps the existing page and focus target mounted.
+  const [keepShell, setKeepShell] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [sheetOpen, setSheetOpen] = useState(false);
   const toast = useToast();
@@ -337,9 +344,12 @@ function Console() {
   }), [toast]);
   const scope: Scope = route.page;
   useEffect(() => {
+    if (intro !== null) {
+      cancelPending();
+      return;
+    }
     const onKey = (event: KeyboardEvent) => {
-      // The introduction has its own keys and nothing behind it answers.
-      if (document.querySelector(".onboarding")) return;
+      if (document.querySelector(".intro-surface")) return;
       const overlay = menuOpen || sheetOpen || document.querySelector(".ds-scrim, .ds-popover") != null;
       if (dispatch(event, shortcuts, { scope: routeRef.current.page, characterKeys: state.prefs.characterKeys, overlay })) return;
       // Esc in a field leaves the field, so the page's keys work again.
@@ -352,25 +362,42 @@ function Console() {
       document.removeEventListener("keydown", onKey);
       window.removeEventListener("blur", onBlur);
     };
-  }, [menuOpen, sheetOpen, shortcuts]);
+  }, [intro, menuOpen, sheetOpen, shortcuts]);
 
-  // The introduction: by itself on the desktop app's first start (or with no
-  // server chosen), and from Settings. Never in the secondary windows.
-  useEffect(watchConnection, []);
-  const [intro, setIntro] = useState<number | null>(null);
-  useEffect(() => {
-    if (route.page === "drawer" || route.page === "watch" || isSecondaryWindow) return;
-    let alive = true;
-    void introNeeded().then(step => { if (alive && step != null) setIntro(step); });
-    const reopen = (event: Event) => setIntro(typeof (event as CustomEvent).detail === "number" ? (event as CustomEvent).detail : 0);
-    window.addEventListener(INTRO_EVENT, reopen);
-    return () => { alive = false; window.removeEventListener(INTRO_EVENT, reopen); };
+  const closeIntro = useCallback(() => {
+    rememberIntro(null);
+    setIntro(null);
   }, []);
-  const closeIntro = useCallback(() => setIntro(null), []);
+  const goToConnection = useCallback(() => {
+    setMenuOpen(false);
+    setSheetOpen(false);
+    closeIntro();
+    openConnectionSettings();
+  }, [closeIntro]);
+  useEffect(() => {
+    // Secondary windows follow connection changes without opening the introduction.
+    if (route.page === "drawer" || route.page === "watch" || isSecondaryWindow) return watchConnection();
+    const stop = watchConnection(desktop => {
+      const { key, step } = desktopIntro(desktop, state.prefs);
+      setIntroKey(key);
+      // A late poll must not replace a resumed step or an explicit menu choice.
+      setIntro(current => current === "checking" ? step : current);
+    });
+    const unsubscribe = listenForSetup(target => {
+      if (target === "connection") goToConnection();
+      else {
+        rememberIntro(0);
+        setKeepShell(true);
+        setIntro(0);
+      }
+    });
+    return () => { stop?.(); unsubscribe(); };
+  }, [goToConnection]);
 
   // Only what the frame itself shows: each page and panel follows its own data.
   const frozen = useStore(dataFrozen);
   const railId = useStore(() => (route.page === "strategy" && state.strategies.has(route.id) ? route.id : null));
+  if (intro === "checking") return <IntroCover onSettings={goToConnection} />;
   if (route.page === "drawer") {
     return (
       <>
@@ -387,7 +414,7 @@ function Console() {
       </div>
     );
   }
-  return (
+  const shell = (
     <div
       className={cx(
         "shell",
@@ -410,7 +437,7 @@ function Console() {
               {route.page === "strategy" ? <StrategyPage key={route.id} id={route.id} /> : null}
               {route.page === "markets" ? <MarketsPage /> : null}
               {route.page === "simulations" ? (route.id ? <SimulationPage key={route.id} id={route.id} /> : <SimulationsPage />) : null}
-              {route.page === "settings" ? <SettingsPage onShortcuts={() => setSheetOpen(true)} /> : null}
+              {route.page === "settings" ? <SettingsPage tab={route.tab} onShortcuts={() => setSheetOpen(true)} /> : null}
             </Suspense>
           </main>
           {railId ? <RightPanel id={railId} /> : null}
@@ -422,8 +449,17 @@ function Console() {
       {menuOpen ? <CommandMenu commands={commands(toast, shortcuts, scope)} onClose={() => setMenuOpen(false)} /> : null}
       {sheetOpen ? <ShortcutSheet shortcuts={shortcuts} scope={scope} onClose={() => setSheetOpen(false)} /> : null}
       <SequenceHint shortcuts={shortcuts} scope={scope} />
-      {intro != null ? <Suspense fallback={null}><Onboarding startAt={intro} onDone={closeIntro} /></Suspense> : null}
     </div>
+  );
+  return (
+    <>
+      {intro === null || keepShell ? shell : null}
+      {intro !== null ? (
+        <Suspense fallback={<IntroCover />}>
+          <Onboarding startAt={intro} doneKey={introKey} onReveal={() => setKeepShell(true)} onDone={closeIntro} />
+        </Suspense>
+      ) : null}
+    </>
   );
 }
 
