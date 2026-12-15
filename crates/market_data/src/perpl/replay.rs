@@ -220,7 +220,11 @@ fn read_order_events(
     let mut events = Vec::new();
     for path in &paths {
         read_order_event_rows(
-            segments.rows(path)?,
+            segments.rows_with(
+                path,
+                super::avro_fast::compile_perpl_event,
+                super::avro_fast::decode_perpl_event,
+            )?,
             start_ns,
             end_ns,
             &mut events,
@@ -280,22 +284,22 @@ fn event_at(timestamp_ns: i64, attrs: BlockchainAttrs) -> EventAt {
 /// An archived order event, as far as replay reads it.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ArchivedOrderEvent {
-    block_number: u64,
-    transaction_index: Option<u64>,
-    log_index: u64,
-    timestamp_ns: i64,
-    transaction_hash: Hex,
-    payload: ArchivedPayload,
+pub(super) struct ArchivedOrderEvent {
+    pub(super) block_number: u64,
+    pub(super) transaction_index: Option<u64>,
+    pub(super) log_index: u64,
+    pub(super) timestamp_ns: i64,
+    pub(super) transaction_hash: Hex,
+    pub(super) payload: ArchivedPayload,
     /// Absent from rows written before the field existed.
     #[serde(default)]
-    received_timestamp_ns: Option<i64>,
+    pub(super) received_timestamp_ns: Option<i64>,
 }
 
 /// The payload union, read by branch index in `PayloadKind` order. Branches
 /// that never change the book are skipped unread.
 #[derive(Deserialize)]
-enum ArchivedPayload {
+pub(super) enum ArchivedPayload {
     OrderRequest(ArchivedOrderRequest),
     OrderPlaced(ArchivedOrder),
     OrderChanged(ArchivedOrder),
@@ -335,52 +339,52 @@ impl ArchivedPayload {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ArchivedOrderRequest {
-    expiry_block: Option<u64>,
+pub(super) struct ArchivedOrderRequest {
+    pub(super) expiry_block: Option<u64>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ArchivedOrder {
-    account_id: u64,
-    order_id: u64,
-    side: ArchivedSide,
-    price_raw: UnscaledDecimal,
-    lot_raw: UnscaledDecimal,
+pub(super) struct ArchivedOrder {
+    pub(super) account_id: u64,
+    pub(super) order_id: u64,
+    pub(super) side: ArchivedSide,
+    pub(super) price_raw: UnscaledDecimal,
+    pub(super) lot_raw: UnscaledDecimal,
     /// The outer `None` is a row written before the payload recorded its own
     /// expiry; the inner one is an order with no expiry.
     #[serde(default, deserialize_with = "present")]
-    expiry_block: Option<Option<u64>>,
+    pub(super) expiry_block: Option<Option<u64>>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ArchivedOrderId {
-    account_id: u64,
-    order_id: u64,
+pub(super) struct ArchivedOrderId {
+    pub(super) account_id: u64,
+    pub(super) order_id: u64,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ArchivedMakerFill {
-    account_id: u64,
-    order_id: u64,
-    price_raw: UnscaledDecimal,
-    filled_lot_raw: UnscaledDecimal,
+pub(super) struct ArchivedMakerFill {
+    pub(super) account_id: u64,
+    pub(super) order_id: u64,
+    pub(super) price_raw: UnscaledDecimal,
+    pub(super) filled_lot_raw: UnscaledDecimal,
     /// Older rows leave it out.
-    remaining_lot_raw: Option<UnscaledDecimal>,
+    pub(super) remaining_lot_raw: Option<UnscaledDecimal>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ArchivedClearing {
-    reason: String,
-    account_id: u64,
-    order_id: u64,
+pub(super) struct ArchivedClearing {
+    pub(super) reason: String,
+    pub(super) account_id: u64,
+    pub(super) order_id: u64,
 }
 
-#[derive(Deserialize)]
-enum ArchivedSide {
+#[derive(Clone, Copy, Deserialize)]
+pub(super) enum ArchivedSide {
     Buy,
     Sell,
 }

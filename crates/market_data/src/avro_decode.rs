@@ -1228,6 +1228,10 @@ impl<'de> de::Deserialize<'de> for RawBytes {
 pub(crate) struct UnscaledDecimal(RawBytes);
 
 impl UnscaledDecimal {
+    pub(crate) fn from_slice(bytes: &[u8]) -> Self {
+        Self(RawBytes::new(bytes))
+    }
+
     pub(crate) fn value(&self) -> BigInt {
         BigInt::from_signed_bytes_be(self.0.as_slice())
     }
@@ -1279,6 +1283,9 @@ impl From<BigInt> for UnscaledDecimal {
 pub(crate) struct Hex(RawBytes);
 
 impl Hex {
+    pub(crate) fn from_slice(bytes: &[u8]) -> Self {
+        Self(RawBytes::new(bytes))
+    }
     /// The bytes as `hex_data` writes them.
     pub(crate) fn to_hex(&self) -> String {
         const DIGITS: &[u8; 16] = b"0123456789abcdef";

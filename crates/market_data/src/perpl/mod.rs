@@ -21,6 +21,7 @@ use std::{
 use tokio::time::Duration;
 
 mod avro;
+mod avro_fast;
 mod book;
 mod checkpoint;
 mod config;
