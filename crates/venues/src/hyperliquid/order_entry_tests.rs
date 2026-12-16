@@ -3,7 +3,8 @@ use super::live::{
     spawn_live_venue_with_heartbeat,
 };
 use super::orders::{
-    ACCEPT_WAIT_NS, CancelAction, Cloid, HyperliquidOrders, MAX_POSTS_IN_FLIGHT, cloid_text,
+    ACCEPT_WAIT_NS, CancelAction, Cloid, HyperliquidOrders, MAX_BATCH_SIZE, MAX_POSTS_IN_FLIGHT,
+    cloid_text,
 };
 use super::signing::HyperliquidSigner;
 use super::units::OrderUnits;
@@ -250,7 +251,7 @@ fn a_modify_whose_new_order_is_refused_still_cancels_the_old_order() {
 /// the old order stays pending cancel until that update arrives.
 #[test]
 fn a_modify_of_an_order_the_venue_does_not_hold_rolls_back_only_while_placing() {
-    // Unacknowledged parent: modify may have overtaken the placement, so roll back.
+    // Unacknowledged parent (already sent): modify may have overtaken the placement, so roll back.
     let mut orders = orders();
     orders
         .submit(&submit("o1", Side::Buy, 60_000.0, 0.003), NOW)
@@ -375,9 +376,10 @@ fn a_modify_of_an_order_the_venue_does_not_hold_rolls_back_only_while_placing() 
     );
 }
 
-/// The new order of an unanswered modify can be modified at once. Applied in
-/// order, the chain ends at the last; a modify that overtakes the one it names
-/// is refused and rolls back, leaving that order to arrive and rest.
+/// The new order of an already-sent unanswered modify can be modified at once.
+/// Applied in order, the chain ends at the last; a modify that overtakes the
+/// one it names is refused and rolls back, leaving that order to arrive and
+/// rest.
 #[test]
 fn a_modify_can_name_the_new_order_of_an_unanswered_modify() {
     for overtaken in [false, true] {
@@ -441,6 +443,208 @@ fn a_modify_can_name_the_new_order_of_an_unanswered_modify() {
             vec![cancel_accepted("o1")]
         );
     }
+}
+
+/// While `in_flight` is full, a queued modify sits in `queued_modifies` with
+/// `placement_sent == false`; attempting to chain another modify onto its
+/// unsent child is refused locally so the queue cannot grow into a chain.
+#[test]
+fn chained_modifies_while_in_flight_full_are_refused() {
+    let mut orders = orders();
+    resting(&mut orders, "o1", 0.003, 77);
+
+    // Fill all MAX_POSTS_IN_FLIGHT slots with unacknowledged placements.
+    let mut in_flight_posts = Vec::new();
+    for i in 0..MAX_POSTS_IN_FLIGHT {
+        orders
+            .submit(&submit(&format!("pad-{i}"), Side::Buy, 59_000.0, 0.001), NOW)
+            .unwrap();
+        let sent = posts(&mut orders);
+        assert_eq!(sent.len(), 1);
+        in_flight_posts.push(sent.into_iter().next().unwrap());
+    }
+
+    // Queue a valid modify on resting o1: stays queued because in_flight is full.
+    orders.replace(&replace("o1", "o2", 60_001.0), NOW).unwrap();
+    assert!(posts(&mut orders).is_empty());
+    assert!(orders.is_queued(&"o2".into()));
+
+    // Attempting to chain o2 -> o3 (or more) while o2 is unsent is refused.
+    assert!(matches!(
+        orders.replace(&replace("o2", "o3", 60_002.0), NOW),
+        Err(RejectReason::OrderNotLive(_))
+    ));
+    assert!(!orders.is_queued(&"o3".into()));
+
+    // Free one in-flight slot: only the single queued modify o1 -> o2 goes out.
+    events(
+        &mut orders,
+        reply(&in_flight_posts[0], json!([{"resting": {"oid": 1000}}])),
+    );
+    let sent = posts(&mut orders);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(action(&sent[0])["type"], "batchModify");
+    assert_eq!(action(&sent[0])["modifies"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        action(&sent[0])["modifies"][0]["oid"],
+        cloid_text(cloid(1))
+    );
+}
+
+/// Signed `order`, `batchModify`, `cancelByCloid`, and `cancel_all_posts`
+/// batches are chunked to at most `MAX_BATCH_SIZE` entries per signed action
+/// so a single post can never exceed Hyperliquid's per-action weight limit of
+/// 200, and any chunks past `MAX_POSTS_IN_FLIGHT` remain queued for the next
+/// flush.
+#[test]
+fn batches_are_chunked_to_max_batch_size() {
+    let total = MAX_BATCH_SIZE * 2 + 5;
+    let mut orders = orders();
+
+    // 1. Place `total` ALO orders in one flush -> chunked into [50, 50, 5].
+    for i in 0..total {
+        orders
+            .submit(&submit(&format!("p-{i}"), Side::Buy, 60_000.0, 0.001), NOW)
+            .unwrap();
+    }
+    let place_posts = posts(&mut orders);
+    let place_sizes: Vec<usize> = place_posts
+        .iter()
+        .map(|p| {
+            assert_eq!(action(p)["type"], "order");
+            action(p)["orders"].as_array().unwrap().len()
+        })
+        .collect();
+    assert_eq!(place_sizes, vec![MAX_BATCH_SIZE, MAX_BATCH_SIZE, 5]);
+    assert!(!orders.has_queued());
+
+    // Acknowledge all `total` placements.
+    let mut oid = 1_000u64;
+    for post in &place_posts {
+        let count = action(post)["orders"].as_array().unwrap().len();
+        let statuses: Vec<Value> = (0..count)
+            .map(|_| {
+                let id = oid;
+                oid += 1;
+                json!({"resting": {"oid": id}})
+            })
+            .collect();
+        events(&mut orders, reply(post, Value::Array(statuses)));
+    }
+
+    // 2. Queue `total` independent modifies -> chunked into [50, 50, 5].
+    for i in 0..total {
+        orders
+            .replace(
+                &replace(&format!("p-{i}"), &format!("m-{i}"), 60_001.0),
+                NOW,
+            )
+            .unwrap();
+    }
+    let modify_posts = posts(&mut orders);
+    let modify_sizes: Vec<usize> = modify_posts
+        .iter()
+        .map(|p| {
+            assert_eq!(action(p)["type"], "batchModify");
+            action(p)["modifies"].as_array().unwrap().len()
+        })
+        .collect();
+    assert_eq!(modify_sizes, vec![MAX_BATCH_SIZE, MAX_BATCH_SIZE, 5]);
+    assert!(!orders.has_queued());
+
+    // Acknowledge all `total` modifies and cancel their parents.
+    for post in &modify_posts {
+        let count = action(post)["modifies"].as_array().unwrap().len();
+        let statuses: Vec<Value> = (0..count)
+            .map(|_| {
+                let id = oid;
+                oid += 1;
+                json!({"resting": {"oid": id}})
+            })
+            .collect();
+        events(&mut orders, reply(post, Value::Array(statuses)));
+    }
+    for i in 0..total {
+        events(
+            &mut orders,
+            update(cloid((i + 1) as u64), 1_000 + i as u64, "canceled", "0.001", "0.001"),
+        );
+    }
+
+    // 3. `cancel_all_posts` also chunks all `total` open orders into [50, 50, 5].
+    let cancel_all = orders.cancel_all_posts(NOW).unwrap();
+    let cancel_all_sizes: Vec<usize> = cancel_all
+        .iter()
+        .map(|(_, text)| {
+            let v: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(action(&v)["type"], "cancelByCloid");
+            action(&v)["cancels"].as_array().unwrap().len()
+        })
+        .collect();
+    assert_eq!(cancel_all_sizes, vec![MAX_BATCH_SIZE, MAX_BATCH_SIZE, 5]);
+
+    // 4. Queue `total` cancels -> chunked into [50, 50, 5].
+    for i in 0..total {
+        assert_eq!(
+            orders.cancel(&cancel(&format!("m-{i}"), Side::Buy)),
+            CancelAction::Queued
+        );
+    }
+    let cancel_posts = posts(&mut orders);
+    let cancel_sizes: Vec<usize> = cancel_posts
+        .iter()
+        .map(|p| {
+            assert_eq!(action(p)["type"], "cancelByCloid");
+            action(p)["cancels"].as_array().unwrap().len()
+        })
+        .collect();
+    assert_eq!(cancel_sizes, vec![MAX_BATCH_SIZE, MAX_BATCH_SIZE, 5]);
+    assert!(!orders.has_queued());
+
+    // 5. Spillover past `MAX_POSTS_IN_FLIGHT`: fill in_flight to
+    // `MAX_POSTS_IN_FLIGHT - 1`, then queue `total` places (3 chunks). Only 1
+    // chunk flushes immediately; the remaining 2 chunks stay queued until an
+    // in-flight slot frees up.
+    let mut spillover = self::orders();
+    let mut filler_posts = Vec::new();
+    for i in 0..(MAX_POSTS_IN_FLIGHT - 1) {
+        spillover
+            .submit(&submit(&format!("f-{i}"), Side::Buy, 60_000.0, 0.001), NOW)
+            .unwrap();
+        let flushed = posts(&mut spillover);
+        assert_eq!(flushed.len(), 1);
+        filler_posts.push(flushed.into_iter().next().unwrap());
+    }
+    for i in 0..total {
+        spillover
+            .submit(&submit(&format!("s-{i}"), Side::Buy, 60_000.0, 0.001), NOW)
+            .unwrap();
+    }
+    let first_chunk = posts(&mut spillover);
+    assert_eq!(first_chunk.len(), 1);
+    assert_eq!(
+        action(&first_chunk[0])["orders"].as_array().unwrap().len(),
+        MAX_BATCH_SIZE
+    );
+    assert!(
+        spillover.has_queued(),
+        "remaining chunks must stay queued while in_flight is full"
+    );
+
+    // Free two in-flight slots and confirm the remaining [50, 5] chunks flush.
+    for post in filler_posts.iter().take(2) {
+        events(
+            &mut spillover,
+            reply(post, json!([{"resting": {"oid": 9_000}}])),
+        );
+    }
+    let remaining_chunks = posts(&mut spillover);
+    let remaining_sizes: Vec<usize> = remaining_chunks
+        .iter()
+        .map(|p| action(p)["orders"].as_array().unwrap().len())
+        .collect();
+    assert_eq!(remaining_sizes, vec![MAX_BATCH_SIZE, 5]);
+    assert!(!spillover.has_queued());
 }
 
 /// What a replace cannot do is refused before anything is sent, and a refusal
@@ -733,15 +937,18 @@ fn a_cancel_of_an_unsent_modify_child_cancels_locally_and_preserves_parent_cance
         cloid_text(cloid(1))
     );
 
-    // Case 2: unsent parent o1, queued modify o1 -> o2, then cancel o2.
+    // Case 2: unsent parent o1 cannot be replaced; cancelling o1 cancels it locally.
     let mut orders = self::orders();
     orders
         .submit(&submit("o1", Side::Buy, 60_000.0, 0.003), NOW)
         .unwrap();
-    orders.replace(&replace("o1", "o2", 60_001.0), NOW).unwrap();
+    assert!(matches!(
+        orders.replace(&replace("o1", "o2", 60_001.0), NOW),
+        Err(RejectReason::OrderNotLive(_))
+    ));
     assert_eq!(
-        orders.cancel(&cancel("o2", Side::Buy)),
-        CancelAction::CancelledLocally(vec!["o2".into(), "o1".into()])
+        orders.cancel(&cancel("o1", Side::Buy)),
+        CancelAction::CancelledLocally(vec!["o1".into()])
     );
     assert!(!orders.has_queued());
     assert!(!orders.has_open_orders());
@@ -1361,7 +1568,9 @@ fn a_lost_connection_rejects_what_never_went_out_and_settles_the_rest() {
             if internal_order_id.as_str() == "o3" && reason.kind() == RejectKind::UnknownOutcome
     ));
     assert_eq!(orders.open_orders(), vec![cloid(1), cloid(2)]);
-    let (_, cancel_all) = orders.cancel_all_post(NOW).unwrap().unwrap();
+    let mut cancel_all_posts = orders.cancel_all_posts(NOW).unwrap();
+    assert_eq!(cancel_all_posts.len(), 1);
+    let (_, cancel_all) = cancel_all_posts.remove(0);
     let cancel_all: Value = serde_json::from_str(&cancel_all).unwrap();
     assert_eq!(action(&cancel_all)["cancels"].as_array().unwrap().len(), 2);
     assert_eq!(orders.oldest_open_ms(), Some(NOW / 1_000_000));
@@ -2149,6 +2358,89 @@ fn a_position_the_fills_do_not_explain_stops_the_venue() {
     );
 }
 
+/// Two pipelined replaces queued back-to-back in the worker channel flush the
+/// first modify before applying the second, so the second does not locally
+/// reject its own unsent parent while in-flight capacity is available.
+#[test]
+fn back_to_back_pipelined_replaces_flush_parent_before_child() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (mut venue, _o1) = trading_with_a_partial_fill(&socket, &api, Duration::from_secs(5));
+
+    venue.replace(replace("o1", "o2", 60_001.0)).unwrap();
+    venue.replace(replace("o2", "o3", 60_002.0)).unwrap();
+
+    let m1 = socket.expect("batchModify");
+    let m2 = socket.expect("batchModify");
+    assert_eq!(action(&m1)["modifies"].as_array().unwrap().len(), 1);
+    assert_eq!(action(&m2)["modifies"].as_array().unwrap().len(), 1);
+    let m1_new_cloid = action(&m1)["modifies"][0]["order"]["c"].as_str().unwrap();
+    let m2_old_cloid = action(&m2)["modifies"][0]["oid"].as_str().unwrap();
+    assert_eq!(
+        m1_new_cloid, m2_old_cloid,
+        "second batchModify must chain off the first modify's cloid"
+    );
+}
+
+/// A REST cancel sweep with more than `MAX_BATCH_SIZE` resting orders still
+/// sends subsequent chunks even when an earlier chunk reports an error.
+#[test]
+fn rest_cancel_oids_attempts_remaining_chunks_after_chunk_error() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (mut venue, o1) = trading_with_a_partial_fill(&socket, &api, Duration::from_millis(300));
+    let status = update(o1, 77, "canceled", "0.003", "0.002")["data"][0].clone();
+    api.reply("orderStatus", json!({"status": "order", "order": status}));
+    api.reply(
+        "clearinghouseState",
+        json!({"assetPositions": [{"type": "oneWay", "position": {"coin": "BTC", "szi": "0.02"}}]}),
+    );
+    let total = MAX_BATCH_SIZE + 5;
+    let open: Vec<Value> = (1..=total as u64)
+        .map(|oid| {
+            json!({
+                "coin": "BTC",
+                "side": "B",
+                "limitPx": "60000.0",
+                "sz": "0.001",
+                "oid": oid,
+                "timestamp": 1,
+                "origSz": "0.001"
+            })
+        })
+        .collect();
+    api.reply("openOrders", Value::Array(open));
+    api.replies(
+        "exchange:cancel",
+        vec![
+            json!({
+                "status": "ok",
+                "response": {
+                    "type": "cancel",
+                    "data": {"statuses": [{"error": "temporary venue error"}]}
+                }
+            }),
+            json!({
+                "status": "ok",
+                "response": {
+                    "type": "cancel",
+                    "data": {"statuses": ["success"]}
+                }
+            }),
+        ],
+    );
+    socket.close();
+    let error = wait_unhealthy(&mut venue);
+    assert!(error.contains("position is 0.02"), "{error}");
+    let chunk1 = api.expect_action("cancel");
+    let chunk2 = api.expect_action("cancel");
+    assert_eq!(
+        chunk1["action"]["cancels"].as_array().unwrap().len(),
+        MAX_BATCH_SIZE
+    );
+    assert_eq!(chunk2["action"]["cancels"].as_array().unwrap().len(), 5);
+}
+
 /// A fill the strategy did not place stops the venue, which cancels its
 /// orders over the socket it still has.
 #[test]
@@ -2212,8 +2504,14 @@ fn every_request_is_timed_sent_or_not() {
     venue
         .submit(submit("r1", Side::Buy, 60_000.0, 0.001))
         .unwrap();
-    socket.expect("order");
+    let place = socket.expect("order");
     assert_eq!(wait_for_timings(&mut venue, 1), [("r1".to_owned(), true)]);
+    socket.send(reply(&place, json!([{"resting": {"oid": 77}}])));
+    wait_for(&mut venue, |events| {
+        events.iter().any(|event| {
+            matches!(event, OrderEvent::Accepted { internal_order_id, .. } if internal_order_id.as_str() == "r1")
+        })
+    });
     venue
         .replace(ReplaceOrderRequest {
             cancel: cancel("r1", Side::Buy),
