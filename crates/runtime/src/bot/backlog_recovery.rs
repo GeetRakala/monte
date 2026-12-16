@@ -8,7 +8,6 @@
 //! across the gap.
 
 use super::*;
-use monte_engine::SourceExchange;
 
 #[derive(Default)]
 pub(in crate::bot) struct BacklogRecovery {
@@ -105,7 +104,10 @@ impl<V: LiveVenue> LiveRuntime<V> {
                     .gapped
                     .iter()
                     .filter(|instrument| {
-                        SourceExchange::from_instrument(instrument).feed_waits_for_a_snapshot()
+                        self.runner
+                            .engine
+                            .market_data
+                            .feed_waits_for_snapshot(instrument)
                     })
                     .cloned()
                     .collect();
@@ -179,6 +181,7 @@ impl<V: LiveVenue> LiveRuntime<V> {
             .collect();
         for instrument in incremental_ready {
             self.feed_sequences.feeds.remove(&instrument);
+            self.feed_silence.reset_packet_watermark(&instrument);
             self.runner
                 .engine
                 .market_data
@@ -201,8 +204,9 @@ impl<V: LiveVenue> LiveRuntime<V> {
                 // `STALE_FEED_AGE_NS` so quiet off-chain minute book images
                 // (which carry the last venue update timestamp) are accepted
                 // while genuinely stale data is rejected.
+                let stale_limit_ns = self.feed_stale_ages.stale_limit_ns(instrument);
                 let age_ok = packet.timestamp() > 0
-                    && now.saturating_sub(packet.timestamp()) <= STALE_FEED_AGE_NS;
+                    && now.saturating_sub(packet.timestamp()) <= stale_limit_ns;
                 let update = packet.updates().first()?;
                 let snapshot = update.as_book_snapshot()?;
                 // Reject empty BookSnapshot unseed markers emitted when a
@@ -220,9 +224,10 @@ impl<V: LiveVenue> LiveRuntime<V> {
                 return Ok(Some(cycles));
             };
             // Deliberate, validated full-book replacement after discarded
-            // deltas. Restart sequence tracking here rather than releasing on
-            // a timer.
+            // deltas. Restart sequence tracking and the packet watermark here
+            // rather than releasing on a timer or dropping the resync snapshot.
             self.feed_sequences.feeds.remove(instrument);
+            self.feed_silence.reset_packet_watermark(instrument);
             if update.is_recorder_book_snapshot() {
                 self.feed_sequences.reseeding.insert(instrument.clone());
             }

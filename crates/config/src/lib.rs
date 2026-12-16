@@ -9,6 +9,7 @@ mod actor_config;
 mod atlas;
 mod based;
 mod component_config;
+mod feed_overrides;
 mod iteration_validation;
 mod price_collar;
 mod trading_hours;
@@ -31,6 +32,7 @@ pub use component_config::{
     FeedConfig, GlobalPositionProjectorConfig, LookaheadConfig, PnlMonitorParams, SamplerConfig,
     SignalConfig,
 };
+pub use feed_overrides::{FeedRuntimeOverride, FeedSeedingMode};
 pub use trading_hours::{TradingHours, TradingHoursError, TradingHoursStatus};
 pub use venues::*;
 
@@ -62,6 +64,8 @@ pub struct RuntimeConfig {
     /// the runtime marks it stale, for feeds that should not use the default.
     /// See docs/architecture/feed-validity.md.
     pub max_feed_silence_seconds: BTreeMap<InstrumentId, f64>,
+    /// Live only: per-instrument subject, seeding, book policy, and staleness overrides.
+    pub feed_overrides: BTreeMap<InstrumentId, FeedRuntimeOverride>,
     /// Whether the file listed its venues (`venues`) rather than naming one
     /// (`venue`); validation errors name a venue the way the file did.
     listed_venues: bool,
@@ -85,6 +89,8 @@ struct RawRuntimeConfig {
     onchain_blocks: OnchainBlocks,
     #[serde(default)]
     max_feed_silence_seconds: BTreeMap<InstrumentId, f64>,
+    #[serde(default)]
+    feed_overrides: BTreeMap<InstrumentId, FeedRuntimeOverride>,
 }
 
 impl TryFrom<RawRuntimeConfig> for RuntimeConfig {
@@ -104,6 +110,7 @@ impl TryFrom<RawRuntimeConfig> for RuntimeConfig {
             post_trade: raw.post_trade,
             onchain_blocks: raw.onchain_blocks,
             max_feed_silence_seconds: raw.max_feed_silence_seconds,
+            feed_overrides: raw.feed_overrides,
             listed_venues,
         })
     }
@@ -162,6 +169,12 @@ impl RuntimeConfig {
         validate_venues(&self.venues, self.listed_venues, &mut errors);
         validate_post_trade(self.post_trade.as_ref(), &mut errors);
         validate_max_feed_silence(
+            &self.max_feed_silence_seconds,
+            &self.strategy.feeds,
+            &mut errors,
+        );
+        feed_overrides::validate_feed_overrides(
+            &self.feed_overrides,
             &self.max_feed_silence_seconds,
             &self.strategy.feeds,
             &mut errors,
@@ -691,6 +704,15 @@ pub struct FeedSettings {
     /// level whatever this says.
     #[serde(default)]
     pub max_book_depth_bps: Option<f64>,
+    /// Override how the feed transitions from unseeded to valid.
+    #[serde(default)]
+    pub seeding_mode: Option<FeedSeedingMode>,
+    /// Override `SourceExchange::trades_lead_the_book` for this instrument.
+    #[serde(default)]
+    pub trades_lead_the_book: Option<bool>,
+    /// Override `SourceExchange::caps_book_depth` for this instrument.
+    #[serde(default)]
+    pub caps_book_depth: Option<bool>,
     /// Historical archive source (`native` or `external`).
     #[serde(default)]
     pub archive_source: Option<ArchiveSource>,

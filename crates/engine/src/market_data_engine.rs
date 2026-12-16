@@ -1,3 +1,4 @@
+use crate::feed_policy::FeedPolicyOverride;
 use crate::feeds::{FeedIndex, Feeds};
 use crate::market_data::*;
 use monte_config::{FeedConfig, FeedSettings, SignalConfig};
@@ -591,6 +592,8 @@ pub struct MarketDataEngine {
     /// What each level venue's feed keeps, from the strategy's feed configs.
     /// An instrument absent here takes `DEFAULT_MAX_BOOK_DEPTH_BPS`.
     max_book_depth_bps: BTreeMap<InstrumentId, Option<f64>>,
+    /// Per-instrument feed policy overrides from `feed_settings` and/or `runtime.json`.
+    pub(crate) feed_policy_overrides: BTreeMap<InstrumentId, FeedPolicyOverride>,
     /// This process's clock for the live event being applied: when it
     /// received the packet, or when it fired the clock tick. `now_ns` reads it
     /// in place of the event's own timestamp. Only the live runtime sets it;
@@ -614,6 +617,7 @@ impl MarketDataEngine {
             id: NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed),
             stale_order_removals: None,
             max_book_depth_bps: BTreeMap::new(),
+            feed_policy_overrides: BTreeMap::new(),
             live_now_ns: None,
             notification_buf_pool: Vec::new(),
             #[cfg(feature = "profiling")]
@@ -684,16 +688,19 @@ impl MarketDataEngine {
     }
 
     fn insert_empty_feed(&mut self, instrument: InstrumentId) {
+        let (level_updates_seed, level_updates_to_seed) = self.seeding_for(&instrument);
         let mut feed = Feed::new(instrument.clone())
             .with_max_book_depth_bps(self.max_book_depth_bps_for(&instrument))
-            .with_level_updates_seed(level_updates_seed(&instrument));
+            .with_level_updates_seed(level_updates_seed)
+            .with_level_updates_to_seed(level_updates_to_seed);
         self.signal_graph.apply_feed_subscriptions(&mut feed);
         let subs = feed.subscriptions();
         let scalar_only = !subs.scalar_update_subscribers().is_empty()
             && subs.book_update_subscribers().is_empty()
             && subs.trade_update_subscribers().is_empty();
         feed.set_seed_on_scalar(scalar_only);
-        let feed_index = self.feeds.push(feed);
+        let policy = self.resolved_policy_for(&instrument);
+        let feed_index = self.feeds.push(feed, policy);
         self.signal_graph
             .register_feed_index(feed_index.get(), self.feeds.at(feed_index).instrument());
     }
@@ -719,8 +726,8 @@ impl MarketDataEngine {
     /// A strategy reading deeper than the default, which a `PriceForNotional`
     /// with a large `target_notional` and no `max_depth_bps` can, says so with
     /// its own depth or with `0` for every level.
-    fn max_book_depth_bps_for(&self, instrument: &InstrumentId) -> Option<f64> {
-        if !SourceExchange::from_instrument(instrument).caps_book_depth() {
+    pub(crate) fn max_book_depth_bps_for(&self, instrument: &InstrumentId) -> Option<f64> {
+        if !self.caps_book_depth_for(instrument) {
             return None;
         }
         match self.max_book_depth_bps.get(instrument) {
@@ -1178,19 +1185,18 @@ impl MarketDataEngine {
         let mutate_start = self.profile.enabled().then(Instant::now);
         // A snapshot replaces the book, so the feed's own settings and scalars
         // have to be carried over rather than reset.
-        let (scalars, seed_on_scalar) = {
-            let existing = self.feeds.at_mut(index);
-            (
-                std::mem::take(existing.scalars_mut()),
-                existing.seed_on_scalar(),
-            )
-        };
-        let max_book_depth_bps = self.max_book_depth_bps_for(&instrument);
+        let existing = self.feeds.at_mut(index);
+        let max_book_depth_bps = existing.max_book_depth_bps();
+        let level_updates_seed = existing.level_updates_seed();
+        let level_updates_to_seed = existing.level_updates_to_seed();
+        let seed_on_scalar = existing.seed_on_scalar();
+        let scalars = std::mem::take(existing.scalars_mut());
         let mut feed = Feed::from_levels(instrument.clone(), snapshot.bids, snapshot.asks)
             .with_curves(snapshot.curves.as_deref())
             .with_scalars(scalars)
             .with_max_book_depth_bps(max_book_depth_bps)
-            .with_level_updates_seed(level_updates_seed(&instrument))
+            .with_level_updates_seed(level_updates_seed)
+            .with_level_updates_to_seed(level_updates_to_seed)
             .with_seed_on_scalar(seed_on_scalar);
         let seeded = feed.is_valid();
         self.signal_graph.apply_feed_subscriptions(&mut feed);
@@ -1886,14 +1892,6 @@ const NO_EVIDENCE: [Option<CrossingEvidence>; 2] = [None, None];
 
 static NEXT_ENGINE_ID: AtomicU64 = AtomicU64::new(0);
 
-/// Whether level updates may seed the instrument's feed. A feed with a whole
-/// book coming waits for it rather than pricing against the levels that
-/// happen to have moved since the consumer connected. See
-/// `SourceExchange::feed_waits_for_a_snapshot`.
-fn level_updates_seed(instrument: &InstrumentId) -> bool {
-    !SourceExchange::from_instrument(instrument).feed_waits_for_a_snapshot()
-}
-
 fn remove_stale_orders(
     feed: &mut Feed,
     timestamp: Timestamp,
@@ -1926,7 +1924,7 @@ mod depth_cap_tests {
                 InstrumentId::from(instrument),
                 FeedSettings {
                     max_book_depth_bps: Some(bps),
-                    ..Default::default()
+                    ..FeedSettings::default()
                 },
             )])));
         }
