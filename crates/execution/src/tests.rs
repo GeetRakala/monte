@@ -211,6 +211,7 @@ fn modify_cancels_the_parent_and_submits_a_new_order() {
                 quantity: 10.0,
                 status: ActorOrderStatus::PendingCancel,
                 parent_internal_order_id: None,
+                modify_group: None,
             },
             RestingOrder {
                 internal_order_id: child.clone(),
@@ -219,6 +220,7 @@ fn modify_cancels_the_parent_and_submits_a_new_order() {
                 quantity: 6.0,
                 status: ActorOrderStatus::PendingSubmit,
                 parent_internal_order_id: Some(parent.clone()),
+                modify_group: None,
             },
         ]
     );
@@ -248,6 +250,7 @@ fn modify_cancels_the_parent_and_submits_a_new_order() {
             quantity: 6.0,
             status: ActorOrderStatus::Resting,
             parent_internal_order_id: Some(parent),
+            modify_group: None,
         }]
     );
 }
@@ -501,6 +504,45 @@ fn pipelined_modifies_chain_on_a_venue_that_allows_them() {
     );
 }
 
+#[test]
+fn a_canceled_parent_can_finish_after_a_delayed_partial_fill() {
+    let instrument = "HYPERLIQUID.MONUSDCP";
+    let mut manager = live_bid_on(instrument);
+    let parent = InternalOrderId::from("Strategy:test|Quoter:q1|buy|1");
+    let requests = manager
+        .apply_intents([modify_bid_on(instrument, 99.4)], 120)
+        .unwrap();
+    let child = requests[0].internal_order_id();
+    manager
+        .apply_order_event(cancel_rejected(
+            130,
+            &parent,
+            RejectReason::ModifyFillPending,
+        ))
+        .unwrap();
+    manager.apply_intents([], 130_000_000_000).unwrap();
+    assert_eq!(status(&manager, &parent), OrderStatus::PendingFill);
+    let orders =
+        manager.resting_orders_for(&ActorId::from("Quoter:q1"), &InstrumentId::from(instrument));
+    assert!(orders.iter().any(|order| {
+        &order.internal_order_id == child && order.status == ActorOrderStatus::PendingSubmit
+    }));
+    manager
+        .apply_order_event(bid_fill(130_000_000_001, &parent, "fill-1", 4.0))
+        .unwrap();
+    manager
+        .apply_order_event(OrderEvent::CancelAccepted {
+            timestamp: 130,
+            internal_order_id: parent.clone(),
+            transaction_hash: None,
+        })
+        .unwrap();
+    let order = manager.live_order(&parent).unwrap();
+    assert_eq!(order.status, OrderStatus::Canceled);
+    assert_eq!(order.filled_quantity, 4.0);
+    assert_eq!(order.remaining_quantity, 0.0);
+}
+
 /// Once the order a chain of pipelined modifies started from fills, every
 /// modify in the chain is bound to fail: the first names a filled order, and
 /// each later one names an order that never rests. The chain is not extended,
@@ -598,19 +640,11 @@ fn a_pipelined_chain_on_a_rejected_order_is_not_extended() {
     );
 }
 
-/// When an intermediate modify in a 3-step pipelined chain (`A -> B -> C -> D`)
-/// overtakes its parent and rolls back `B` while `D` is still in flight, `D`
-/// is doomed (its parent `C` is `Rejected`). `OrderManager` reports `D` to
-/// Actors as `PendingCancel` so `preferred_resting_order` selects a newer live
-/// chain (`B -> E -> F`) instead of looping on `D`'s stale price.
 #[test]
-fn doomed_pipelined_modify_descendant_is_reported_as_pending_cancel() {
+fn a_pending_modify_is_cancelable_after_its_predecessor_is_rejected() {
     let instrument = "HYPERLIQUID.MONUSDCP";
     let mut manager = live_bid_on(instrument);
-    let [_a, b, c, d, e, f] =
-        [1, 2, 3, 4, 5, 6].map(|n| InternalOrderId::from(format!("Strategy:test|Quoter:q1|buy|{n}")));
-
-    // A -> B (99.4) -> C (99.3) -> D (99.2)
+    let [b, c] = [2, 3].map(|n| InternalOrderId::from(format!("Strategy:test|Quoter:q1|buy|{n}")));
     manager
         .apply_intents([modify_bid_on(instrument, 99.4)], 120)
         .unwrap();
@@ -618,87 +652,25 @@ fn doomed_pipelined_modify_descendant_is_reported_as_pending_cancel() {
         .apply_intents([modify_bid_on(instrument, 99.3)], 121)
         .unwrap();
     manager
-        .apply_intents([modify_bid_on(instrument, 99.2)], 122)
+        .apply_order_event(OrderEvent::Rejected {
+            timestamp: 122,
+            internal_order_id: b,
+            reason: RejectReason::RateLimited("busy".into()),
+            transaction_hash: None,
+        })
         .unwrap();
-
-    // C overtakes B: B rolls back (`BatchRolledBack`) and C is `Rejected`,
-    // while D is still `PendingSubmit` in flight.
-    for event in (Replacement {
-        parent: b.clone(),
-        child: c.clone(),
-    })
-    .rejected(125, RejectReason::ReplacedOrderGone, None)
-    {
-        manager.apply_order_event(event).unwrap();
-    }
-    assert_eq!(status(&manager, &b), OrderStatus::PendingSubmit);
-    assert_eq!(status(&manager, &c), OrderStatus::Rejected);
-    assert_eq!(status(&manager, &d), OrderStatus::PendingSubmit);
-
-    // Start a live chain off B: B -> E (99.3) -> F (99.5).
-    manager
-        .apply_intents([modify_bid_on(instrument, 99.3)], 126)
-        .unwrap();
-    manager
-        .apply_intents([modify_bid_on(instrument, 99.5)], 127)
-        .unwrap();
-    assert_eq!(status(&manager, &e), OrderStatus::PendingSubmitAndCancel);
-    assert_eq!(status(&manager, &f), OrderStatus::PendingSubmit);
-
-    let resting =
-        manager.resting_orders_for(&ActorId::from("Quoter:q1"), &InstrumentId::from(instrument));
-    let d_view = resting
-        .iter()
-        .find(|o| o.internal_order_id == d)
-        .expect("doomed D still tracked until its reject arrives");
-    assert_eq!(d_view.status, monte_actors::ActorOrderStatus::PendingCancel);
-    let f_view = resting
-        .iter()
-        .find(|o| o.internal_order_id == f)
-        .expect("live F present");
-    assert_eq!(f_view.status, monte_actors::ActorOrderStatus::PendingSubmit);
-
-    let preferred = monte_actors::preferred_resting_order(&resting, Side::Buy)
-        .expect("preferred buy order");
-    assert_eq!(
-        preferred.internal_order_id, f,
-        "Quoter must see live F, not doomed D"
-    );
-
-    // A single-side Cancel must skip doomed D (nonce 4) and cancel live F (nonce 6).
-    let cancel_requests = manager
+    let requests = manager
         .apply_intents(
             [OrderIntent::Cancel {
                 actor_id: ActorId::from("Quoter:q1"),
                 instrument: InstrumentId::from(instrument),
                 side: Side::Buy,
             }],
-            128,
+            123,
         )
         .unwrap();
-    assert_eq!(cancel_requests.len(), 1);
-    assert_eq!(
-        cancel_requests[0].internal_order_id(),
-        &f,
-        "cancel_one must cancel live F rather than doomed D"
-    );
-
-    // Cancel-all must also omit doomed D.
-    let cancel_all_requests = manager
-        .apply_intents(
-            [OrderIntent::CancelAllForActor {
-                actor_id: ActorId::from("Quoter:q1"),
-                instrument: InstrumentId::from(instrument),
-            }],
-            129,
-        )
-        .unwrap();
-    assert!(
-        cancel_all_requests
-            .iter()
-            .all(|req| req.internal_order_id() != &d),
-        "cancel_all must not emit a cancel for doomed D: {cancel_all_requests:?}"
-    );
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].internal_order_id(), &c);
 }
 
 /// Pipelined modify chains stop once `MAX_PIPELINED_MODIFY_DEPTH` unanswered
@@ -748,6 +720,44 @@ fn pipelined_modify_chain_stops_at_max_depth() {
         .apply_intents([modify_bid_on(instrument, 98.0)], 206)
         .unwrap();
     assert_eq!(reqs.len(), 1, "should resume pipelining after ack");
+}
+
+#[test]
+fn an_early_ack_for_the_latest_modify_frees_only_one_slot() {
+    use crate::manager::MAX_PIPELINED_MODIFY_DEPTH;
+    let instrument = "HYPERLIQUID.MONUSDCP";
+    let mut manager = live_bid_on(instrument);
+    let mut latest = None;
+    for step in 0..MAX_PIPELINED_MODIFY_DEPTH {
+        let requests = manager
+            .apply_intents(
+                [modify_bid_on(instrument, 99.4 - step as f64 * 0.01)],
+                120 + step as u64,
+            )
+            .unwrap();
+        latest = Some(requests[0].internal_order_id().clone());
+    }
+    manager
+        .apply_order_event(OrderEvent::Accepted {
+            timestamp: 200,
+            internal_order_id: latest.unwrap(),
+            venue_order_id: VenueOrderId::from("latest"),
+            transaction_hash: None,
+        })
+        .unwrap();
+    assert_eq!(
+        manager
+            .apply_intents([modify_bid_on(instrument, 98.0)], 201)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        manager
+            .apply_intents([modify_bid_on(instrument, 97.0)], 202)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 /// Elsewhere a modify waits for its answer, even where a pending order could
@@ -1398,6 +1408,7 @@ fn cancel_rejected_as_already_filled_waits_for_the_fill() {
             quantity: 10.0,
             status: ActorOrderStatus::PendingCancel,
             parent_internal_order_id: None,
+            modify_group: None,
         }]
     );
 
@@ -2018,6 +2029,7 @@ fn resting_orders_exclude_iocs_and_completed_orders() {
             quantity: 10.0,
             status: ActorOrderStatus::Resting,
             parent_internal_order_id: None,
+            modify_group: None,
         }]
     );
 }
@@ -2075,6 +2087,7 @@ fn terminal_gtc_orders_are_removed_from_resting_lookups() {
             quantity: 4.0,
             status: ActorOrderStatus::PendingSubmit,
             parent_internal_order_id: None,
+            modify_group: None,
         }]
     );
 }

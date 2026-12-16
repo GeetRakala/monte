@@ -1,7 +1,7 @@
 //! The order state behind Hyperliquid order entry, with no I/O: requests in,
 //! signed websocket `post`s out; venue messages in, order events out.
 //!
-//! Each order gets a cloid, our 128-bit client order ID, before it is sent:
+//! Each fresh submit gets a cloid, our 128-bit client order ID:
 //! this run's start time in the high 64 bits and a counter in the low 64, so
 //! no run reuses one and an update for another run's order is never taken
 //! for ours. The venue's `oid` comes from the placement reply or the first
@@ -18,7 +18,7 @@
 //! the placement reply, `orderUpdates`, and `userFills`. So:
 //!
 //! - an order is accepted by whichever of the reply and an update names its
-//!   `oid` first;
+//!   `oid` first. For shared cloids the post reply identifies the request;
 //! - an update that ends an order (canceled, or filled) carries how much of
 //!   it filled, and the order ends only once its fills add up to that: a
 //!   cancel can overtake the last fill's report;
@@ -36,19 +36,11 @@
 //! of the placement sent before it (80 of 80 on testnet), but in case it does,
 //! a cancel sent before the acknowledgment and refused as [`ORDER_GONE`] while
 //! the order has not ended is sent once more, at the acknowledgment if there
-//! is none yet. At most one cancel per order is in flight.
+//! is none yet. At most one cancel per wire cloid is in flight.
 //!
-//! A replace is one `batchModify` entry: it names the old order by cloid and
-//! gives the new order its own cloid, so the venue cancels the one and rests
-//! the other, the order manager's parent and child. It can go out while the
-//! old order's own placement or modify is already posted and unanswered (but
-//! not while the old order is still unsent in a local queue): the venue
-//! applies it to whichever order holds that cloid when it arrives. A modify
-//! that overtakes the placement it names finds no order and is refused, which
-//! reads as a rollback that leaves the old order to arrive and rest. A new
-//! order the venue refuses after cancelling the old one (`Error placing new
-//! order during modify`, such as a post-only order that would cross) leaves
-//! the old order's cancel to its own update.
+//! A replace keeps the original wire cloid. Local keys still distinguish
+//! every price and quantity. Post replies associate those keys with venue
+//! oids, and terminal updates identify which order survived a race.
 
 mod modify;
 mod replies;
@@ -67,10 +59,12 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::value::RawValue;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Posts awaiting a reply, below the venue's limit of 100 per connection.
 pub(crate) const MAX_POSTS_IN_FLIGHT: usize = 64;
+/// Number of rows returned by historicalOrders.
+const HISTORY_LIMIT: usize = 2000;
 
 /// Maximum entries in a single signed `order`, `cancelByCloid`, `cancel`, or
 /// `batchModify` action, keeping every signed action safely below Hyperliquid's
@@ -145,6 +139,12 @@ pub(crate) const ACCEPT_WAIT_NS: Timestamp = 200 * 1_000_000;
 
 #[derive(Debug)]
 struct Order {
+    wire_cloid: Cloid,
+    /// A modify was sent in place of this order. Its cancellation is
+    /// provisional until we know which oid actually left the book.
+    replacing: bool,
+    /// Orders known to have landed before this modify was sent.
+    predecessors: Vec<Cloid>,
     internal_order_id: InternalOrderId,
     side: Side,
     tif: &'static str,
@@ -170,11 +170,20 @@ struct Order {
     ending: Option<Ending>,
 }
 
+/// An explicit cancel can outlive the local order that requested it.
+/// Keep the request ID for send timing even after that order is removed.
+#[derive(Debug)]
+struct CancelTarget {
+    wire: Cloid,
+    key: Cloid,
+    request_id: Option<InternalOrderId>,
+}
+
 /// What a sent post carried, to read its reply by.
 #[derive(Debug)]
 enum Batch {
     Place(Vec<Cloid>),
-    Cancel(Vec<Cloid>),
+    Cancel(Vec<CancelTarget>),
     /// Each modify's old and new order.
     Modify(Vec<(Cloid, Cloid)>),
 }
@@ -182,7 +191,8 @@ enum Batch {
 impl Batch {
     fn len(&self) -> usize {
         match self {
-            Self::Place(cloids) | Self::Cancel(cloids) => cloids.len(),
+            Self::Place(cloids) => cloids.len(),
+            Self::Cancel(targets) => targets.len(),
             Self::Modify(pairs) => pairs.len(),
         }
     }
@@ -219,14 +229,20 @@ pub(crate) struct HyperliquidOrders {
     /// The high 64 bits of every cloid this run issues.
     session: u64,
     next_sequence: u64,
+    // Keys here and in batches are local, unique even across modifies.
     orders: HashMap<Cloid, Order>,
+    groups: HashMap<Cloid, modify::ModifyGroup>,
+    changed_groups: std::collections::BTreeSet<Cloid>,
     cloids: HashMap<InternalOrderId, Cloid>,
     oids: HashMap<u64, Cloid>,
     queued_places: Vec<Cloid>,
-    queued_cancels: Vec<Cloid>,
+    /// Wire cloid and local target. The target may end before a slot opens.
+    queued_cancels: Vec<CancelTarget>,
     /// Each queued modify's old and new order.
     queued_modifies: Vec<(Cloid, Cloid)>,
-    in_flight: HashMap<u64, Batch>,
+    /// Post IDs increase in send order. A missing reply must trigger
+    /// recovery even while pongs and unrelated replies keep arriving.
+    in_flight: BTreeMap<u64, (Timestamp, Batch)>,
     next_post_id: u64,
     /// Trade IDs already counted, so a fill that two streams report (or a
     /// recovery reads again) counts once.
@@ -257,12 +273,14 @@ impl HyperliquidOrders {
             session: now,
             next_sequence: 1,
             orders: HashMap::new(),
+            groups: HashMap::new(),
+            changed_groups: Default::default(),
             cloids: HashMap::new(),
             oids: HashMap::new(),
             queued_places: Vec::new(),
             queued_cancels: Vec::new(),
             queued_modifies: Vec::new(),
-            in_flight: HashMap::new(),
+            in_flight: BTreeMap::new(),
             next_post_id: 1,
             seen_fills: HashSet::new(),
             parked_fills: Vec::new(),
@@ -299,7 +317,7 @@ impl HyperliquidOrders {
         Ok(())
     }
 
-    /// Validate `request` and open it under a new cloid, not yet queued.
+    /// Allocate a unique local key. A modify inherits its wire cloid in replace.
     pub(super) fn open_order(
         &mut self,
         request: &SubmitOrderRequest,
@@ -345,6 +363,9 @@ impl HyperliquidOrders {
         self.orders.insert(
             cloid,
             Order {
+                wire_cloid: cloid,
+                replacing: false,
+                predecessors: Vec::new(),
                 internal_order_id: request.internal_order_id.clone(),
                 side: request.side,
                 tif,
@@ -376,13 +397,25 @@ impl HyperliquidOrders {
             .orders
             .get_mut(&cloid)
             .expect("indexed orders are open");
+        // A stale command can race a terminal update. A cancel by the
+        // shared cloid would now target a different version.
+        if order.ending.is_some() {
+            return CancelAction::Deferred;
+        }
         match order.cancel {
             CancelState::None => {
+                if let Some(group) = self.groups.get_mut(&order.wire_cloid) {
+                    group.cancel = modify::GroupCancel::Queued;
+                }
                 if !order.placement_sent {
                     return CancelAction::CancelledLocally(self.cancel_unsent(cloid));
                 }
                 order.cancel = CancelState::Queued;
-                self.queued_cancels.push(cloid);
+                self.queued_cancels.push(CancelTarget {
+                    wire: order.wire_cloid,
+                    key: cloid,
+                    request_id: Some(request.internal_order_id.clone()),
+                });
                 CancelAction::Queued
             }
             // The cancel already requested decides the outcome.
@@ -414,7 +447,14 @@ impl HyperliquidOrders {
             return cancelled;
         };
         let (parent, _) = self.queued_modifies.remove(pos);
-        cancelled.push(self.remove(target).internal_order_id);
+        let removed = self.remove(target);
+        cancelled.push(removed.internal_order_id);
+        self.queued_cancels.push(CancelTarget {
+            wire: removed.wire_cloid,
+            key: parent,
+            // The child was canceled locally. The parent cancel is automatic.
+            request_id: None,
+        });
         let Some(parent_order) = self.orders.get_mut(&parent) else {
             return cancelled;
         };
@@ -423,8 +463,8 @@ impl HyperliquidOrders {
             "queued modify parent must already have been sent"
         );
         if parent_order.ending.is_none() {
+            parent_order.replacing = false;
             parent_order.cancel = CancelState::Queued;
-            self.queued_cancels.push(parent);
         }
         cancelled
     }
@@ -444,8 +484,10 @@ impl HyperliquidOrders {
         self.cloids.get(internal_order_id).is_some_and(|cloid| {
             self.queued_places.contains(cloid)
                 || self.queued_modifies.iter().any(|(_, child)| child == cloid)
-                || self.orders[cloid].cancel == CancelState::Queued
-        })
+        }) || self
+            .queued_cancels
+            .iter()
+            .any(|target| target.request_id.as_ref() == Some(internal_order_id))
     }
 
     pub(crate) fn has_queued(&self) -> bool {
@@ -462,17 +504,27 @@ impl HyperliquidOrders {
     /// refused to sign.
     pub(crate) fn take_posts(&mut self, now: Timestamp) -> Result<Vec<Post>, String> {
         let mut posts = Vec::new();
-        let mut ready: Vec<Cloid> = std::mem::take(&mut self.queued_cancels)
+        let mut ready: Vec<_> = std::mem::take(&mut self.queued_cancels)
             .into_iter()
-            .filter(|cloid| {
-                self.orders
-                    .get(cloid)
-                    .is_some_and(|order| order.cancel == CancelState::Queued)
+            .filter(|target| {
+                if let Some(group) = self.groups.get(&target.wire) {
+                    // The cloid is established even when the surviving
+                    // version has no oid yet. Its reply can follow the cancel.
+                    matches!(group.cancel, modify::GroupCancel::Queued)
+                        && group
+                            .members
+                            .iter()
+                            .any(|id| self.orders[id].ending.is_none())
+                } else {
+                    self.orders.get(&target.key).is_some_and(|order| {
+                        order.cancel == CancelState::Queued && order.ending.is_none()
+                    })
+                }
             })
             .collect();
         while !ready.is_empty() && self.in_flight.len() < MAX_POSTS_IN_FLIGHT {
             let take = ready.len().min(MAX_BATCH_SIZE);
-            let chunk: Vec<Cloid> = ready.drain(..take).collect();
+            let chunk = ready.drain(..take).collect();
             posts.push(self.cancel_post(chunk, now)?);
         }
         if !ready.is_empty() {
@@ -511,14 +563,19 @@ impl HyperliquidOrders {
     }
 
     /// Sign a non-empty chunk of cancels into one websocket post.
-    fn cancel_post(&mut self, cancels: Vec<Cloid>, now: Timestamp) -> Result<Post, String> {
-        for cloid in &cancels {
-            let order = self.orders.get_mut(cloid).expect("filtered open");
-            order.cancel = CancelState::Sent;
-            order.cancel_early = order.placing;
+    fn cancel_post(&mut self, targets: Vec<CancelTarget>, now: Timestamp) -> Result<Post, String> {
+        let action = self.cancel_action(targets.iter().map(|target| target.wire));
+        for &CancelTarget { wire, key, .. } in &targets {
+            if let Some(order) = self.orders.get_mut(&key) {
+                order.cancel = CancelState::Sent;
+                // Only a fresh submit can be overtaken by a cancel.
+                order.cancel_early = order.placing && key == wire;
+            }
+            if let Some(group) = self.groups.get_mut(&wire) {
+                group.cancel = modify::GroupCancel::Sent;
+            }
         }
-        let action = self.cancel_action(&cancels);
-        self.post(action, Some(Batch::Cancel(cancels)), now)
+        self.post(action, Some(Batch::Cancel(targets)), now)
     }
 
     fn order_wire(&self, cloid: Cloid) -> Wire {
@@ -536,17 +593,16 @@ impl HyperliquidOrders {
                     Wire::Map(vec![("tif", Wire::StaticStr(order.tif))]),
                 )]),
             ),
-            ("c", Wire::Str(cloid_text(cloid))),
+            ("c", Wire::Str(cloid_text(order.wire_cloid))),
         ])
     }
 
-    fn cancel_action(&self, cloids: &[Cloid]) -> Wire {
+    fn cancel_action(&self, cloids: impl Iterator<Item = Cloid>) -> Wire {
         let cancels = cloids
-            .iter()
             .map(|cloid| {
                 Wire::Map(vec![
                     ("asset", Wire::UInt(u64::from(self.units.asset))),
-                    ("cloid", Wire::Str(cloid_text(*cloid))),
+                    ("cloid", Wire::Str(cloid_text(cloid))),
                 ])
             })
             .collect();
@@ -567,8 +623,14 @@ impl HyperliquidOrders {
         self.next_post_id += 1;
         let requests = batch.as_ref().map_or_else(Vec::new, |batch| {
             let cloids: Vec<Cloid> = match batch {
-                Batch::Place(cloids) | Batch::Cancel(cloids) => cloids.clone(),
-                Batch::Modify(pairs) => pairs.iter().map(|(_, child)| *child).collect(),
+                Batch::Place(cloids) => cloids.clone(),
+                Batch::Cancel(targets) => {
+                    return targets
+                        .iter()
+                        .filter_map(|target| target.request_id.clone())
+                        .collect();
+                }
+                Batch::Modify(pairs) => pairs.iter().map(|(_, key)| *key).collect(),
             };
             cloids
                 .iter()
@@ -577,12 +639,16 @@ impl HyperliquidOrders {
                 .collect()
         });
         if let Some(batch) = batch {
-            self.in_flight.insert(id, batch);
+            self.in_flight.insert(id, (now, batch));
         }
         Ok(Post {
             text: post_message(id, &signed),
             requests,
         })
+    }
+
+    pub(super) fn oldest_post_sent(&self) -> Option<Timestamp> {
+        self.in_flight.first_key_value().map(|(_, (sent, _))| *sent)
     }
 
     /// The body of a POST to `/exchange` carrying `action`, signed now.
@@ -676,6 +742,7 @@ impl HyperliquidOrders {
             }
             _ => {}
         }
+        self.reconcile_modifies(now, &mut events)?;
         self.check_parked_fills()?;
         Ok(events)
     }
@@ -710,6 +777,7 @@ impl HyperliquidOrders {
             }
             _ => {}
         }
+        self.reconcile_modifies(now, &mut events)?;
         self.check_parked_fills()?;
         Ok(events)
     }
@@ -732,7 +800,12 @@ impl HyperliquidOrders {
         match order.oid {
             None => {
                 order.oid = Some(oid);
-                self.oids.insert(oid, cloid);
+                if self.oids.insert(oid, cloid).is_some() {
+                    return Err(fatal(format!("Hyperliquid reused active oid {oid}")));
+                }
+                if self.groups.contains_key(&order.wire_cloid) {
+                    self.changed_groups.insert(order.wire_cloid);
+                }
             }
             Some(known) if known != oid => {
                 return Err(fatal(format!(
@@ -757,18 +830,42 @@ impl HyperliquidOrders {
                     VenueEvent::venue_time_follows(accepted)
                 }
             });
-        } else if let (Stamp::Venue(timestamp), Some(_)) = (at, order.venue_time_due) {
-            order.venue_time_due = None;
-            self.venue_times.push(VenueTime {
-                internal_order_id: order.internal_order_id.clone(),
-                venue_ts: Some(timestamp),
-            });
+        }
+        // A buffered open can predate both the post reply and a fill.
+        // Resolve its timestamp before a parked fill releases the accept.
+        if order.venue_time_due.is_some() {
+            let venue_ts = match at {
+                Stamp::Venue(timestamp) => Some(timestamp),
+                Stamp::Local(_) => self.groups.get(&order.wire_cloid).and_then(|group| {
+                    group.waiting.iter().find_map(|update| {
+                        if update["status"] == "open"
+                            && update["order"]["oid"].as_u64() == Some(oid)
+                            && let Stamp::Venue(timestamp) =
+                                Stamp::from_ms(update["statusTimestamp"].as_u64(), now)
+                        {
+                            return Some(timestamp);
+                        }
+                        None
+                    })
+                }),
+            };
+            if let Some(timestamp) = venue_ts {
+                order.venue_time_due = None;
+                self.venue_times.push(VenueTime {
+                    internal_order_id: order.internal_order_id.clone(),
+                    venue_ts: Some(timestamp),
+                });
+            }
         }
         if order.placing {
             order.placing = false;
             if order.cancel == CancelState::Deferred {
                 order.cancel = CancelState::Queued;
-                self.queued_cancels.push(cloid);
+                self.queued_cancels.push(CancelTarget {
+                    wire: order.wire_cloid,
+                    key: cloid,
+                    request_id: None,
+                });
             }
         }
         let (waiting, rest): (Vec<Value>, Vec<Value>) = std::mem::take(&mut self.parked_fills)
@@ -915,13 +1012,37 @@ impl HyperliquidOrders {
         if update.coin != Some(self.units.coin.as_str()) {
             return Ok(());
         }
-        let Some(cloid) = update.cloid.and_then(parse_cloid) else {
+        let Some(wire) = update.cloid.and_then(parse_cloid) else {
             return Ok(());
         };
-        if !self.orders.contains_key(&cloid) {
-            // Another run's order, or one of ours that has ended.
+        let cloid = if let Some(group) = self.groups.get_mut(&wire) {
+            if let Some(&key) = update.oid.and_then(|oid| self.oids.get(&oid)) {
+                if self.orders[&key].wire_cloid != wire {
+                    return Err(fatal("Hyperliquid oid and cloid disagree".to_owned()));
+                }
+                key
+            } else {
+                // Only the post binds an ambiguous oid to a specific request.
+                // Late updates for retired oids are discarded after all replies.
+                if update.oid.is_none() {
+                    return Err(fatal(format!("Hyperliquid order update without oid: {}", update.raw)));
+                }
+                if group.members.iter().any(|key| self.orders[key].placing) {
+                    let value = serde_json::from_str(&update.raw.to_string())
+                        .map_err(|e| fatal(format!("invalid order update: {e}")))?;
+                    group.waiting.push(value);
+                }
+                return Ok(());
+            }
+        } else if self
+            .orders
+            .get(&wire)
+            .is_some_and(|order| order.wire_cloid == wire)
+        {
+            wire
+        } else {
             return Ok(());
-        }
+        };
         let at = Stamp::from_ms(update.status_timestamp, now);
         let Some(oid) = update.oid else {
             return Err(fatal(format!(
@@ -972,6 +1093,23 @@ impl HyperliquidOrders {
         // brings is on our clock, and one waiting for its time gives up.
         self.acknowledge(cloid, oid, Stamp::Local(now), now, events)?;
         if let Some(order) = self.orders.get_mut(&cloid) {
+            if self.groups.contains_key(&wire) {
+                self.changed_groups.insert(wire);
+                // A later request may have landed first. Its order is no
+                // longer a quote, even if the fill stream is lagging. Keep
+                // the exposure reserved until we can account for the fills.
+                if kind == EndKind::Cancelled
+                    && order.filled < original - remaining
+                    && order.ending.is_none()
+                {
+                    events.push(at.event(OrderEvent::CancelRejected {
+                        reason: RejectReason::ModifyFillPending,
+                        timestamp: at.timestamp(),
+                        internal_order_id: order.internal_order_id.clone(),
+                        transaction_hash: None,
+                    }));
+                }
+            }
             order.ending = Some(Ending {
                 kind,
                 venue_filled: original - remaining,
@@ -1159,6 +1297,14 @@ impl HyperliquidOrders {
             left_book: false,
         }));
         if filled_all {
+            // A full fill consumes the shared cloid. Other versions may
+            // still be waiting for their cancellation updates.
+            let wire = self.orders[&cloid].wire_cloid;
+            if let Some(group) = self.groups.get(&wire) {
+                for key in &group.members {
+                    self.orders.get_mut(key).unwrap().replacing = false;
+                }
+            }
             self.remove(cloid);
             return Ok(());
         }
@@ -1177,6 +1323,21 @@ impl HyperliquidOrders {
 
     fn remove(&mut self, cloid: Cloid) -> Order {
         let order = self.orders.remove(&cloid).expect("removed orders are open");
+        if let Some(group) = self.groups.get_mut(&order.wire_cloid) {
+            if let Some(oid) = order.oid {
+                // The venue returns at most 2,000 historical orders.
+                if group.retired.len() == HISTORY_LIMIT {
+                    group.retired.pop_front();
+                }
+                group.retired.push_back(oid);
+            }
+            group.members.retain(|key| *key != cloid);
+            if group.members.is_empty() {
+                self.groups.remove(&order.wire_cloid);
+            } else {
+                self.changed_groups.insert(order.wire_cloid);
+            }
+        }
         self.cloids.remove(&order.internal_order_id);
         if let Some(oid) = order.oid {
             self.oids.remove(&oid);
