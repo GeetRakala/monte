@@ -78,6 +78,27 @@ pub struct NatsClient {
     current_read_timeout: Option<Option<Duration>>,
 }
 
+fn validate_nats_subject(subject: &str, label: &str) -> Result<()> {
+    anyhow::ensure!(
+        !subject.is_empty()
+            && !subject
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_ascii_control())
+            && subject.split('.').all(|token| !token.is_empty()),
+        "invalid NATS {label}: {subject:?}"
+    );
+    Ok(())
+}
+
+fn validate_nats_publish_subject(subject: &str, label: &str) -> Result<()> {
+    validate_nats_subject(subject, label)?;
+    anyhow::ensure!(
+        !subject.contains('*') && !subject.contains('>'),
+        "invalid NATS {label} (wildcards not allowed on publish): {subject:?}"
+    );
+    Ok(())
+}
+
 impl NatsClient {
     /// Connect to `addr`, `host:port` or `user:pass@host:port` /
     /// `token@host:port` as [`crate::live_publish::nats_addr_from_url`]
@@ -86,9 +107,77 @@ impl NatsClient {
     /// this waits for the server to accept the client, so a rejected identity
     /// fails here rather than on the first read.
     pub fn connect(addr: &str, client_name: &str, subjects: &[String]) -> Result<Self> {
+        Self::connect_inner(addr, client_name, subjects, None, None)
+    }
+
+    /// Like [`Self::connect`], but bounds total TCP connect time, initial
+    /// `INFO`/auth handshake, `answer_server` reads, and socket writes with
+    /// explicit timeouts.
+    pub fn connect_with_timeouts(
+        addr: &str,
+        client_name: &str,
+        subjects: &[String],
+        connect_timeout: Duration,
+        io_timeout: Duration,
+    ) -> Result<Self> {
+        Self::connect_inner(
+            addr,
+            client_name,
+            subjects,
+            Some(connect_timeout),
+            Some(io_timeout),
+        )
+    }
+
+    fn connect_inner(
+        addr: &str,
+        client_name: &str,
+        subjects: &[String],
+        connect_timeout: Option<Duration>,
+        io_timeout: Option<Duration>,
+    ) -> Result<Self> {
+        for subject in subjects {
+            validate_nats_subject(subject, "subject")?;
+        }
         let (auth, host) = nats_auth::split_nats_addr(addr).map_err(|error| anyhow!(error))?;
-        let stream =
-            TcpStream::connect(host).with_context(|| format!("failed to connect {host}"))?;
+        let stream = match connect_timeout {
+            Some(timeout) => {
+                use std::net::ToSocketAddrs;
+                let deadline = Instant::now() + timeout;
+                let mut last_err = None;
+                let mut connected = None;
+                for sock_addr in host
+                    .to_socket_addrs()
+                    .with_context(|| format!("failed to resolve {host}"))?
+                {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        last_err = Some(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!("timed out after {timeout:?} connecting to {host}"),
+                        ));
+                        break;
+                    }
+                    match TcpStream::connect_timeout(&sock_addr, remaining) {
+                        Ok(stream) => {
+                            connected = Some(stream);
+                            break;
+                        }
+                        Err(err) => last_err = Some(err),
+                    }
+                }
+                match connected {
+                    Some(stream) => stream,
+                    None => {
+                        return Err(last_err
+                            .map(anyhow::Error::from)
+                            .unwrap_or_else(|| anyhow!("resolved no socket addresses for {host}")))
+                        .with_context(|| format!("failed to connect {host}"));
+                    }
+                }
+            }
+            None => TcpStream::connect(host).with_context(|| format!("failed to connect {host}"))?,
+        };
         stream
             .set_nodelay(true)
             .context("failed to set TCP_NODELAY")?;
@@ -96,6 +185,11 @@ impl NatsClient {
         let writer = stream
             .try_clone()
             .context("failed to clone NATS TCP stream")?;
+        if let Some(timeout) = io_timeout {
+            writer
+                .set_write_timeout(Some(timeout))
+                .context("failed to set NATS write timeout")?;
+        }
         let mut client = Self {
             reader: BufReader::new(stream),
             writer,
@@ -103,11 +197,14 @@ impl NatsClient {
             payload_read_timeout: DEFAULT_PAYLOAD_READ_TIMEOUT,
             current_read_timeout: None,
         };
+        if let Some(timeout) = io_timeout {
+            client.set_read_timeout(Some(timeout))?;
+        }
         let info = client.read_info_line()?;
         let server = nats_auth::read_server_info(&info).map_err(|error| anyhow!(error))?;
         client.write_line(&nats_auth::connect_line(client_name, auth.as_ref()))?;
         if auth.is_some() || server.auth_required {
-            client.await_connect_accepted()?;
+            client.await_connect_accepted(io_timeout)?;
         }
         for (index, subject) in subjects.iter().enumerate() {
             client.write_line(&format!("SUB {subject} {}", index + 1))?;
@@ -119,21 +216,18 @@ impl NatsClient {
 
     /// Ping after `CONNECT` and wait for the `PONG`: a server that rejects
     /// the credentials answers `-ERR` instead and closes the connection.
-    fn await_connect_accepted(&mut self) -> Result<()> {
+    fn await_connect_accepted(&mut self, io_timeout: Option<Duration>) -> Result<()> {
         self.write_line("PING")?;
         self.flush()?;
-        self.set_read_timeout(Some(CONNECT_ACCEPT_TIMEOUT))?;
+        self.set_read_timeout(Some(io_timeout.unwrap_or(CONNECT_ACCEPT_TIMEOUT)))?;
         nats_auth::await_connect_accepted(&mut self.reader, &mut self.writer)
             .map_err(|error| anyhow!(error))?;
-        self.set_read_timeout(None)
+        self.set_read_timeout(io_timeout)
     }
 
     /// Add or remove a subscription without interrupting other instruments.
     pub fn subscribe(&mut self, subject: &str, sid: u64) -> Result<()> {
-        anyhow::ensure!(
-            !subject.is_empty() && !subject.chars().any(char::is_whitespace),
-            "invalid NATS subject"
-        );
+        validate_nats_subject(subject, "subject")?;
         self.write_line(&format!("SUB {subject} {sid}"))?;
         self.flush()
     }
@@ -266,10 +360,8 @@ impl NatsClient {
         idle_timeout: Option<Duration>,
     ) -> Result<Option<NatsMessage>> {
         loop {
-            if let Some(timeout) = idle_timeout
-                && !self.reader.buffer().contains(&b'\n')
-            {
-                self.set_read_timeout(Some(timeout))?;
+            if !self.reader.buffer().contains(&b'\n') {
+                self.set_read_timeout(idle_timeout)?;
             }
             let bytes = match self.reader.read_line(&mut self.pending_line) {
                 Ok(bytes) => bytes,
@@ -329,6 +421,10 @@ impl NatsClient {
         reply: Option<&str>,
         payload: &[u8],
     ) -> Result<()> {
+        validate_nats_publish_subject(subject, "subject")?;
+        if let Some(reply) = reply {
+            validate_nats_publish_subject(reply, "reply subject")?;
+        }
         match reply {
             Some(reply) => self.write_line(&format!("PUB {subject} {reply} {}", payload.len()))?,
             None => self.write_line(&format!("PUB {subject} {}", payload.len()))?,
@@ -384,8 +480,8 @@ impl NatsClient {
         header: MsgHeader,
         allow_idle_timeout: bool,
     ) -> Result<NatsMessage> {
-        if allow_idle_timeout && self.reader.buffer().len() < header.size.saturating_add(2) {
-            self.set_read_timeout(Some(self.payload_read_timeout))?;
+        if self.reader.buffer().len() < header.size.saturating_add(2) {
+            self.set_read_timeout(allow_idle_timeout.then_some(self.payload_read_timeout))?;
         }
         let mut payload = vec![0_u8; header.size];
         self.reader
@@ -1792,6 +1888,18 @@ mod tests {
     }
 
     #[test]
+    fn rejects_mixed_time_updates_before_building_packets() {
+        let payload = json!({
+            "exchange": "OKX", "instrument": "BTCUSDT", "received_ts_ns": 6,
+            "updates": [
+                {"type": "MarketDataUpdate", "update": trade_update_value()},
+                {"type": "BookDelta", "side": "buy", "price": 1.0, "qty_after": 2.0}
+            ]
+        });
+        assert!(parse_venue_envelope(payload.to_string().as_bytes()).is_err());
+    }
+
+    #[test]
     fn a_heartbeat_needs_no_header() {
         for payload in [
             r#"{"packet_type":"Heartbeat"}"#,
@@ -1897,6 +2005,52 @@ mod tests {
         let dup_after_null = br#"{"exchange":"BINANCE","instrument":null,"instrument":"BTCUSDT","channel":"default","publisher_sequence":1,"publisher_session_id":"s","event_ts_ns":10,"received_ts_ns":10,"normalized_ts_ns":10,"published_ts_ns":10,"updates":[{"type":"RowBoundary"}]}"#;
         assert!(canonical::parse_envelope(dup_after_null).is_none());
         assert!(parse_market_data_envelope(dup_after_null).is_err());
+    }
+
+    #[test]
+    fn connect_with_timeouts_allows_blocking_next_message_past_io_timeout() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .write_all(b"INFO {\"server_id\":\"test\"}\r\n")
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            // Read CONNECT, SUB, PING and reply PONG.
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).unwrap();
+                if n == 0 {
+                    return;
+                }
+                if line.starts_with("PING") {
+                    stream.write_all(b"PONG\r\n").unwrap();
+                    stream.flush().unwrap();
+                    break;
+                }
+            }
+            // Wait longer than client's 50ms io_timeout before sending a message.
+            std::thread::sleep(Duration::from_millis(120));
+            stream
+                .write_all(b"MSG md.test 1 2\r\nok\r\n")
+                .unwrap();
+            stream.flush().unwrap();
+        });
+
+        let mut client = NatsClient::connect_with_timeouts(
+            &format!("nats://{addr}"),
+            "test-client",
+            &["md.test".to_owned()],
+            Duration::from_secs(2),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        let msg = client.next_message().unwrap();
+        assert_eq!(msg.subject, "md.test");
+        assert_eq!(msg.payload, b"ok");
+        server.join().unwrap();
     }
 
     #[test]
