@@ -608,7 +608,9 @@ fn has_pending(reader: &BufReader<TcpStream>) -> std::io::Result<bool> {
 }
 
 /// Answer everything the server has sent on a connection that only
-/// publishes, without blocking: a `PONG` for each `PING`.
+/// publishes, sending a `PONG` for each `PING`. Never wait for a line to
+/// start. A partial line can wait for the socket read timeout or, on a
+/// nonblocking publisher, up to `ANSWER_SERVER_READ_TIMEOUT`.
 ///
 /// The server pings every client, about once an hour even one that is
 /// publishing constantly, and closes one that leaves two pings unanswered as
@@ -628,13 +630,7 @@ pub(crate) fn answer_server(
 ) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
     while has_pending(reader)? {
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
-            return Err(Error::new(
-                ErrorKind::UnexpectedEof,
-                "NATS server closed the connection",
-            ));
-        }
+        let line = read_line_waiting(reader, ANSWER_SERVER_READ_TIMEOUT)?;
         let line = line.trim_end_matches(['\r', '\n']);
         if line == "PING" {
             writer.write_all(b"PONG\r\n")?;
@@ -651,6 +647,62 @@ pub(crate) fn answer_server(
         }
     }
     Ok(())
+}
+
+const ANSWER_SERVER_READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn read_line_waiting(
+    reader: &mut BufReader<TcpStream>,
+    timeout: Duration,
+) -> std::io::Result<String> {
+    use std::io::{Error, ErrorKind};
+    let deadline = Instant::now() + timeout;
+    // A nonblocking read can stop inside a UTF-8 character. Decode only
+    // after collecting the entire line so no partial character is lost.
+    let mut line = Vec::new();
+    loop {
+        match reader.read_until(b'\n', &mut line) {
+            Ok(_) if !line.ends_with(b"\n") => {
+                return Err(Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "NATS server closed the connection",
+                ));
+            }
+            Ok(_) => {
+                return String::from_utf8(line).map_err(|e| Error::new(ErrorKind::InvalidData, e));
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                // Unix also reports an expired blocking read timeout as
+                // WouldBlock. Respect the timeout set by the client.
+                if reader.get_ref().read_timeout()?.is_some() {
+                    return Err(error);
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "timed out waiting for NATS server line",
+                    ));
+                }
+                let timeout_ms =
+                    remaining.as_millis().clamp(1, libc::c_int::MAX as u128) as libc::c_int;
+                let mut fds = [libc::pollfd {
+                    fd: reader.get_ref().as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                }];
+                // SAFETY: `fds` points to one live `pollfd` covering `reader`'s open fd.
+                let rc = unsafe { libc::poll(fds.as_mut_ptr(), 1, timeout_ms) };
+                if rc < 0 {
+                    let poll_err = std::io::Error::last_os_error();
+                    if poll_err.kind() != std::io::ErrorKind::Interrupted {
+                        return Err(poll_err);
+                    }
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// [`answer_server`] for a long-lived publisher: a [`PermissionsViolation`]
@@ -1359,6 +1411,70 @@ mod answer_server_tests {
         settle();
         let error = answer_server(&mut reader, &mut writer).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    fn with_split_line(
+        prefix: &[u8],
+        suffix: &[u8],
+        check: impl FnOnce(&mut BufReader<TcpStream>),
+    ) {
+        let (mut reader, _, mut server) = connected();
+        server.write_all(prefix).unwrap();
+        reader.fill_buf().unwrap();
+        reader.get_ref().set_nonblocking(true).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                server.write_all(suffix).unwrap();
+            });
+            check(&mut reader);
+        });
+    }
+
+    #[test]
+    fn answer_server_handles_split_ping_on_nonblocking_socket() {
+        with_split_line(b"PI", b"NG\r\n", |reader| {
+            let mut replies = Vec::new();
+            answer_server(reader, &mut replies).unwrap();
+            assert_eq!(replies, b"PONG\r\n");
+        });
+    }
+
+    #[test]
+    fn nonblocking_line_preserves_split_utf8() {
+        with_split_line(
+            b"INFO {\"server_name\":\"caf\xc3",
+            b"\xa9\"}\r\n",
+            |reader| {
+                let line = read_line_waiting(reader, ANSWER_SERVER_READ_TIMEOUT).unwrap();
+                assert_eq!(line, "INFO {\"server_name\":\"café\"}\r\n");
+            },
+        );
+    }
+
+    #[test]
+    fn stalled_nonblocking_line_times_out() {
+        let (mut reader, _, mut server) = connected();
+        server.write_all(b"PI").unwrap();
+        reader.fill_buf().unwrap();
+        reader.get_ref().set_nonblocking(true).unwrap();
+        let error = read_line_waiting(&mut reader, Duration::from_millis(20)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn blocking_read_timeout_is_not_retried() {
+        let (mut reader, _, mut server) = connected();
+        server.write_all(b"PI").unwrap();
+        reader.fill_buf().unwrap();
+        reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let start = Instant::now();
+        let error = answer_server(&mut reader, &mut Vec::new()).unwrap_err();
+        assert!(is_timeout_error(&error));
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 
     #[cfg(target_os = "linux")]
