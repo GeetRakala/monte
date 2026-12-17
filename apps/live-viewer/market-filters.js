@@ -57,7 +57,8 @@ window.MarketFilters = class MarketFilters {
   }
 
   classify(instrument) {
-    const [exchange, symbol = ""] = instrument.toUpperCase().split(".");
+    const [exchange, ...parts] = instrument.toUpperCase().split(".");
+    const symbol = parts.pop() ?? "";
     const family = window.MarketFilters.families.find(group => group.aliases.some(alias => symbol.startsWith(alias)))?.key || "Other";
     return { instrument, exchange, family };
   }
