@@ -725,6 +725,7 @@ class StrategyDefinitionTests(unittest.TestCase):
                 "seeding_mode": "immediate",
                 "trades_lead_the_book": False,
                 "caps_book_depth": False,
+                "requires_book": False,
             },
             "KURU.MONUSDC": {
                 "seeding_mode": "wait_for_snapshot",
@@ -739,6 +740,7 @@ class StrategyDefinitionTests(unittest.TestCase):
                 "seeding_mode": "immediate",
                 "trades_lead_the_book": False,
                 "caps_book_depth": False,
+                "requires_book": False,
             },
             "KURU1.MONUSDC": {
                 "seeding_mode": "wait_for_snapshot",
@@ -769,6 +771,7 @@ class StrategyDefinitionTests(unittest.TestCase):
             {"BINANCE.MONUSDTP": {"seeding_mode": 1}},
             {"BINANCE.MONUSDTP": {"trades_lead_the_book": 0}},
             {"BINANCE.MONUSDTP": {"caps_book_depth": "false"}},
+            {"BINANCE.MONUSDTP": {"requires_book": 0}},
             {"BINANCE.MONUSDTP": {"max_book_depth_bps": -1}},
             {"BINANCE.MONUSDTP": {"max_book_depth_bps": True}},
             {"BINANCE.MONUSDTP": {"max_book_depth_bps": float("nan")}},

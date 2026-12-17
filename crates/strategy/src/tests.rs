@@ -4,7 +4,7 @@ use monte_actors::{
     Actor, ActorContext, ActorOrderEvent, ActorOrderEventKind, ActorOrderStatus, ActorParams,
     Aggressor, InFlightIoc, OrderIntent, Quoter, RestingOrder,
 };
-use monte_config::{SignalConfig, StrategyConfig};
+use monte_config::{FeedSettings, SignalConfig, StrategyConfig};
 use monte_core::{
     ActorId, BookEvent, BookLevel, InternalOrderId, OrderType, Side, TimeInForce, VenueOrderId,
 };
@@ -4687,7 +4687,7 @@ fn engine_routes_end_of_packet_actor_decisions_before_impulse_reset() {
         "KURU1.MONUSDC",
         0.01,
     ));
-    let feed_indices = FeedIndices::new(&market_data);
+    let feed_indices = FeedIndices::new(&market_data, |_| true);
     let feeds_crossed = vec![false; market_data.feeds.len()];
     let mut engine = StrategyEngine {
         market_data,
@@ -5500,6 +5500,492 @@ fn a_shared_cycle_holds_for_a_crossed_feed_the_shared_books_omit() {
         crossed.order_requests
     );
     assert_eq!(crossed.order_requests.len(), 2);
+}
+
+/// [`quoter_with_reference_feed_config`] with the traded feed's settings
+/// saying whether the strategy needs its book.
+fn quoter_config_requiring_traded_book(requires_book: bool) -> StrategyConfig {
+    let mut config = quoter_with_reference_feed_config("");
+    config.feed_settings.insert(
+        InstrumentId::from("KURU1.MONUSDC"),
+        FeedSettings {
+            requires_book,
+            ..FeedSettings::default()
+        },
+    );
+    config
+}
+
+/// A runner whose Quoter has a bid and an ask resting, on a traded feed
+/// whose book the strategy needs or not. Both feeds hold a two-sided book
+/// before the Quoter first runs, so it quotes the same way either way.
+fn runner_with_two_resting_quotes(
+    requires_book: bool,
+) -> (
+    StrategyRunner<RecordingExecutionVenue, InMemoryPostTradeSink>,
+    Vec<InternalOrderId>,
+) {
+    let options = RuntimeBuildOptions::new(0.01)
+        .with_strategy_id("Strategy:runner")
+        .with_cancel_identifier_for_instrument(
+            "KURU1.MONUSDC",
+            CancelOrderIdentifier::VenueOrderId,
+        );
+    let engine = StrategyEngine::from_config(
+        &quoter_config_requiring_traded_book(requires_book),
+        &options,
+        &SignalRegistry::with_builtins(),
+    )
+    .unwrap();
+    let mut runner = StrategyRunner::new(
+        engine,
+        RecordingExecutionVenue::new(),
+        InMemoryPostTradeSink::new(),
+    );
+    for instrument in ["KURU1.MONUSDC", "REF.MONUSDC"] {
+        runner
+            .engine
+            .market_data
+            .on_book_snapshot(BookSnapshot::new(
+                0,
+                instrument,
+                [FeedBookLevel::aggregate(99.0, 10_000.0)],
+                [FeedBookLevel::aggregate(101.0, 10_000.0)],
+            ));
+    }
+    let quote_cycle = runner
+        .on_book_update(
+            "REF.MONUSDC",
+            BookUpdate::new(1, Side::Buy, 100.0, 0.0, 10_000.0),
+        )
+        .unwrap();
+    assert_eq!(quote_cycle.order_requests.len(), 2);
+    let quotes = runner
+        .venue
+        .requests()
+        .iter()
+        .map(|request| request.internal_order_id().clone())
+        .collect::<Vec<_>>();
+    for (index, id) in quotes.iter().enumerate() {
+        runner.venue.push_event(OrderEvent::Accepted {
+            timestamp: 6,
+            internal_order_id: id.clone(),
+            venue_order_id: VenueOrderId::from(format!("venue-{index}")),
+            transaction_hash: None,
+        });
+    }
+    runner.poll_venue().unwrap();
+    (runner, quotes)
+}
+
+/// A runner whose Quoter is on a traded feed whose book the strategy needs
+/// or not, with the reference feed seeded and nothing yet on the traded one.
+fn runner_with_reference_book(
+    requires_book: bool,
+) -> StrategyRunner<RecordingExecutionVenue, InMemoryPostTradeSink> {
+    let config = quoter_config_requiring_traded_book(requires_book);
+    let options = RuntimeBuildOptions::new(0.01).with_strategy_id("Strategy:runner");
+    let engine =
+        StrategyEngine::from_config(&config, &options, &SignalRegistry::with_builtins()).unwrap();
+    let mut runner = StrategyRunner::new(
+        engine,
+        RecordingExecutionVenue::new(),
+        InMemoryPostTradeSink::new(),
+    );
+    runner
+        .engine
+        .market_data
+        .on_book_snapshot(BookSnapshot::new(
+            1,
+            "REF.MONUSDC",
+            [FeedBookLevel::aggregate(99.0, 10_000.0)],
+            [FeedBookLevel::aggregate(101.0, 10_000.0)],
+        ));
+    runner
+}
+
+/// The Quoter's submits in `requests`.
+fn submits(requests: &[OrderRequest]) -> usize {
+    (requests.iter())
+        .filter(|request| matches!(request, OrderRequest::Submit(_)))
+        .count()
+}
+
+/// An Actor quoting a book whose settings say `requires_book: false` waits
+/// for that book's first frame, without holding the strategy. A snapshot
+/// with no levels, which is how the book looks before a sole maker's first
+/// quote, is enough for it to quote, where a book the strategy needs stays
+/// unseeded and holds every Actor.
+#[test]
+fn an_actor_waits_for_the_first_frame_of_a_book_the_strategy_does_not_need() {
+    let traded = InstrumentId::from("KURU1.MONUSDC");
+    for requires_book in [true, false] {
+        let mut runner = runner_with_reference_book(requires_book);
+
+        let unseen = runner
+            .on_book_update(
+                "REF.MONUSDC",
+                BookUpdate::new(2, Side::Buy, 100.0, 0.0, 10_000.0),
+            )
+            .unwrap();
+
+        if requires_book {
+            assert!(!runner.engine.feeds_valid());
+            assert_eq!(runner.engine.unseeded_feeds(), [&traded]);
+        } else {
+            assert!(runner.engine.feeds_valid());
+            assert!(runner.engine.unseeded_feeds().is_empty());
+        }
+        assert!(unseen.order_requests.is_empty(), "no frame of the traded book yet");
+
+        // The first frame must wake the Actor even if the reference stays quiet.
+        let seen_empty = runner
+            .engine
+            .on_market_data_packet(MarketDataPacket::book_snapshot(BookSnapshot::new(
+                3,
+                "KURU1.MONUSDC",
+                Vec::<FeedBookLevel>::new(),
+                Vec::<FeedBookLevel>::new(),
+            )))
+            .unwrap();
+
+        if requires_book {
+            assert!(!runner.engine.feeds_valid());
+            assert_eq!(runner.engine.unseeded_feeds(), [&traded]);
+            assert!(seen_empty.order_requests.is_empty(), "still unseeded");
+        } else {
+            assert!(runner.engine.feeds_valid());
+            assert_eq!(
+                submits(&seen_empty.order_requests),
+                2,
+                "the Quoter quotes the empty book, got {:?}",
+                seen_empty.order_requests
+            );
+        }
+    }
+}
+
+/// An application that builds the engine from a config with no Actors and
+/// adds its own afterwards gets the same: the Actor waits for its book's
+/// first frame, then quotes it empty. Nothing about a book the strategy does
+/// not need is read from the Actors when the engine is built.
+#[test]
+fn an_actor_added_after_the_engine_is_built_quotes_an_empty_book_not_needed() {
+    let config = quoter_config_requiring_traded_book(false);
+    let mut bare = config.clone();
+    bare.actors.clear();
+    bare.pnl_mark_signal = Some(monte_config::PnlMarkSignalConfig::single("Midpoint:fair"));
+    let options = RuntimeBuildOptions::new(0.01)
+        .with_strategy_id("Strategy:runner")
+        .with_starting_position("KURU1.MONUSDC", 0.0);
+    let mut engine =
+        StrategyEngine::from_config(&bare, &options, &SignalRegistry::with_builtins()).unwrap();
+    let mut with_actors = StrategyRuntime::from_config(&config, &options).unwrap();
+    with_actors.state = engine.strategy.state.clone();
+    engine.strategy = with_actors;
+    let mut runner = StrategyRunner::new(
+        engine,
+        RecordingExecutionVenue::new(),
+        InMemoryPostTradeSink::new(),
+    );
+    runner
+        .engine
+        .market_data
+        .on_book_snapshot(BookSnapshot::new(
+            1,
+            "REF.MONUSDC",
+            [FeedBookLevel::aggregate(99.0, 10_000.0)],
+            [FeedBookLevel::aggregate(101.0, 10_000.0)],
+        ));
+
+    let unseen = runner
+        .on_book_update(
+            "REF.MONUSDC",
+            BookUpdate::new(2, Side::Buy, 100.0, 0.0, 10_000.0),
+        )
+        .unwrap();
+    assert!(unseen.order_requests.is_empty(), "no frame of the traded book yet");
+
+    runner
+        .engine
+        .market_data
+        .on_book_snapshot(BookSnapshot::new(
+            3,
+            "KURU1.MONUSDC",
+            Vec::<FeedBookLevel>::new(),
+            Vec::<FeedBookLevel>::new(),
+        ));
+    let seen_empty = runner
+        .on_book_update(
+            "REF.MONUSDC",
+            BookUpdate::new(4, Side::Sell, 100.5, 0.0, 10_000.0),
+        )
+        .unwrap();
+    assert_eq!(
+        submits(&seen_empty.order_requests),
+        2,
+        "the Quoter quotes the empty book, got {:?}",
+        seen_empty.order_requests
+    );
+}
+
+/// In a batch run the shared book map holds no book with no levels, and the
+/// shared engine applies the updates. An Actor quoting a book its strategy
+/// does not need still quotes it empty once the shared engine shows a frame
+/// of it, and still waits before.
+#[test]
+fn a_shared_cycle_quotes_an_empty_book_the_strategy_does_not_need() {
+    let config = quoter_config_requiring_traded_book(false);
+    let options = RuntimeBuildOptions::new(0.01).with_strategy_id("Strategy:shared");
+    let registry = SignalRegistry::with_builtins();
+    let mut engine = StrategyEngine::from_config(&config, &options, &registry).unwrap();
+    let mut shared = MarketDataEngine::from_signal_configs(
+        &config.signals,
+        ["OTHER.MONUSDC", "REF.MONUSDC", "KURU1.MONUSDC"].map(InstrumentId::from),
+        &registry,
+    )
+    .unwrap();
+    shared.on_book_snapshot(BookSnapshot::new(
+        1,
+        "REF.MONUSDC",
+        [FeedBookLevel::aggregate(99.0, 10_000.0)],
+        [FeedBookLevel::aggregate(101.0, 10_000.0)],
+    ));
+    let shared_cycle = |engine: &mut StrategyEngine,
+                        timestamp,
+                        notifications: &[SignalNotification],
+                        shared: &MarketDataEngine| {
+        let fair_values = shared.signal_snapshots_for(engine.fair_value_signal_ids());
+        let books = shared.aggregate_books_for(engine.actor_instruments());
+        assert!(books.is_empty(), "the traded book has no levels");
+        engine
+            .on_shared_market_data_cycle(timestamp, 0, notifications, &fair_values, &books, shared)
+            .unwrap()
+    };
+
+    let unseen = shared_cycle(&mut engine, 2, &[], &shared);
+    assert!(unseen.order_requests.is_empty(), "no frame of the traded book yet");
+
+    shared.on_book_snapshot(BookSnapshot::new(
+        3,
+        "KURU1.MONUSDC",
+        Vec::<FeedBookLevel>::new(),
+        Vec::<FeedBookLevel>::new(),
+    ));
+    let seen_empty = shared_cycle(&mut engine, 3, &[], &shared);
+
+    assert_eq!(
+        submits(&seen_empty.order_requests),
+        2,
+        "the Quoter quotes the empty book, got {:?}",
+        seen_empty.order_requests
+    );
+
+    // A fill, applied against the same shared map, reaches the Quoter, which
+    // requotes the empty book.
+    let quotes = (seen_empty.order_requests.iter())
+        .filter_map(|request| match request {
+            OrderRequest::Submit(submit) => Some(submit.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let bid = quotes.iter().find(|quote| quote.side == Side::Buy).unwrap();
+    let mut events = (quotes.iter().enumerate())
+        .map(|(index, quote)| OrderEvent::Accepted {
+            timestamp: 5,
+            internal_order_id: quote.internal_order_id.clone(),
+            venue_order_id: VenueOrderId::from(format!("venue-{index}")),
+            transaction_hash: None,
+        })
+        .collect::<Vec<_>>();
+    events.push(OrderEvent::Filled {
+        timestamp: 6,
+        internal_order_id: bid.internal_order_id.clone(),
+        fill_id: "fill-1".to_owned(),
+        liquidity: FillLiquidity::Passive,
+        side: Side::Buy,
+        price: bid.price,
+        quantity: bid.quantity,
+        fee_quote: 0.0,
+        transaction_hash: None,
+        left_book: true,
+    });
+    let fair_values = shared.signal_snapshots_for(engine.fair_value_signal_ids());
+    let books = shared.aggregate_books_for(engine.actor_instruments());
+    let cycles = engine
+        .on_order_events_with_context(events, &fair_values, &books)
+        .unwrap();
+    let after_fill = &cycles.last().unwrap().order_requests;
+    assert!(
+        submits(after_fill) >= 1,
+        "the Quoter saw the fill and requoted, got {after_fill:?}"
+    );
+}
+
+/// A reference book whose settings say `requires_book: false`, which no
+/// Actor quotes, holds nothing back even before it shows any book: the
+/// strategy's Signals fall back from it.
+#[test]
+fn a_reference_book_the_strategy_does_not_need_is_not_waited_for() {
+    let reference = InstrumentId::from("REF.MONUSDC");
+    for requires_book in [true, false] {
+        let mut config = quoter_with_reference_feed_config("");
+        config.feed_settings.insert(
+            reference.clone(),
+            FeedSettings {
+                requires_book,
+                ..FeedSettings::default()
+            },
+        );
+        let options = RuntimeBuildOptions::new(0.01).with_strategy_id("Strategy:runner");
+        let mut engine =
+            StrategyEngine::from_config(&config, &options, &SignalRegistry::with_builtins())
+                .unwrap();
+        engine.market_data.on_book_snapshot(BookSnapshot::new(
+            1,
+            "KURU1.MONUSDC",
+            [FeedBookLevel::aggregate(99.0, 10_000.0)],
+            [FeedBookLevel::aggregate(101.0, 10_000.0)],
+        ));
+
+        assert_eq!(engine.feeds_valid(), !requires_book);
+        let unseeded = engine.unseeded_feeds();
+        if requires_book {
+            assert_eq!(unseeded, [&reference]);
+        } else {
+            assert!(unseeded.is_empty(), "{unseeded:?}");
+        }
+    }
+}
+
+/// A crossed book on a feed whose settings say `requires_book: false` neither
+/// holds the Actors nor cancels: the quotes stay, and the feed is not listed
+/// as crossed.
+#[test]
+fn a_crossed_book_the_strategy_does_not_need_cancels_nothing() {
+    let (mut runner, _quotes) = runner_with_two_resting_quotes(false);
+
+    let crossed = runner
+        .on_book_update(
+            "KURU1.MONUSDC",
+            BookUpdate::new(7, Side::Buy, 101.5, 0.0, 10_000.0),
+        )
+        .unwrap();
+
+    assert!(runner.engine.feeds_valid());
+    assert!(runner.engine.crossed_feeds().is_empty());
+    assert!(
+        !(crossed.order_requests.iter()).any(|request| matches!(request, OrderRequest::Cancel(_))),
+        "nothing is cancelled for the crossing, got {:?}",
+        crossed.order_requests
+    );
+}
+
+/// A feed whose book the strategy does not need still holds it while stale
+/// or gapped: those say the feed itself stopped or lost messages, which the
+/// live runtime cancels open orders for and holds through until the feed
+/// recovers.
+#[test]
+fn a_stale_or_gapped_feed_holds_the_strategy_though_its_book_is_not_needed() {
+    let instrument = InstrumentId::from("KURU1.MONUSDC");
+    for gapped in [false, true] {
+        let (mut runner, _quotes) = runner_with_two_resting_quotes(false);
+        let market_data = &mut runner.engine.market_data;
+        if gapped {
+            assert!(market_data.set_feed_gapped(&instrument, true));
+        } else {
+            assert!(market_data.set_feed_stale(&instrument, true));
+        }
+
+        let moved = runner
+            .on_book_update(
+                "REF.MONUSDC",
+                BookUpdate::new(7, Side::Buy, 100.5, 0.0, 10_000.0),
+            )
+            .unwrap();
+
+        assert!(!runner.engine.feeds_valid());
+        assert_eq!(runner.engine.unseeded_feeds(), [&instrument]);
+        assert!(
+            moved.order_requests.is_empty(),
+            "no Actor runs while the feed is held, got {:?}",
+            moved.order_requests
+        );
+    }
+}
+
+/// A fill still reaches its Actor while a book the strategy does not need
+/// (`requires_book: false`) has been emptied, so the Actor requotes; were
+/// the book needed, the fill would cancel every order and no Actor would see
+/// it.
+#[test]
+fn a_fill_reaches_its_actor_while_a_book_the_strategy_does_not_need_is_empty() {
+    for requires_book in [true, false] {
+        let (mut runner, quotes) = runner_with_two_resting_quotes(requires_book);
+        // A snapshot with no levels unseeds the traded feed; the next cycle
+        // sees it invalid.
+        runner
+            .engine
+            .market_data
+            .on_book_snapshot(BookSnapshot::new(
+                7,
+                "KURU1.MONUSDC",
+                Vec::<FeedBookLevel>::new(),
+                Vec::<FeedBookLevel>::new(),
+            ));
+        runner
+            .on_book_update(
+                "REF.MONUSDC",
+                BookUpdate::new(8, Side::Buy, 100.0, 10_000.0, 20_000.0),
+            )
+            .unwrap();
+        assert_eq!(runner.engine.feeds_valid(), !requires_book);
+        let bid = runner
+            .venue
+            .requests()
+            .iter()
+            .find_map(|request| match request {
+                OrderRequest::Submit(submit) if submit.side == Side::Buy => Some(submit.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(quotes.contains(&bid.internal_order_id));
+        let sent_before = runner.venue.requests().len();
+
+        runner.venue.push_event(OrderEvent::Filled {
+            timestamp: 9,
+            internal_order_id: bid.internal_order_id.clone(),
+            fill_id: "fill-1".to_owned(),
+            liquidity: FillLiquidity::Passive,
+            side: Side::Buy,
+            price: bid.price,
+            quantity: bid.quantity,
+            fee_quote: 0.0,
+            transaction_hash: None,
+            left_book: true,
+        });
+        runner.poll_venue().unwrap();
+
+        let after_fill = &runner.venue.requests()[sent_before..];
+        let submits = (after_fill.iter())
+            .filter(|request| matches!(request, OrderRequest::Submit(_)))
+            .count();
+        let cancels = (after_fill.iter())
+            .filter(|request| matches!(request, OrderRequest::Cancel(_)))
+            .count();
+        if requires_book {
+            assert_eq!(
+                (submits, cancels),
+                (0, 1),
+                "the fill cancels the other quote, got {after_fill:?}"
+            );
+        } else {
+            assert!(
+                submits >= 1,
+                "the Quoter saw the fill and requoted, got {after_fill:?}"
+            );
+        }
+    }
 }
 
 /// A crossed book stops the strategy: the quotes cannot be cancelled before

@@ -509,6 +509,23 @@ impl StrategyRuntime {
         signal_notifications: &[SignalNotification],
         force_all: bool,
     ) -> Vec<OrderIntent> {
+        self.collect_actor_intents_from_updates_and_books(
+            fair_values,
+            books,
+            signal_notifications,
+            force_all,
+            &[],
+        )
+    }
+
+    pub(crate) fn collect_actor_intents_from_updates_and_books(
+        &self,
+        fair_values: &BTreeMap<SignalId, SignalSnapshot>,
+        books: &BTreeMap<InstrumentId, BookEvent>,
+        signal_notifications: &[SignalNotification],
+        force_all: bool,
+        first_books: &[InstrumentId],
+    ) -> Vec<OrderIntent> {
         let mut projected_sell_quantities = self.working_sell_quantities();
         let mut intents = Vec::new();
 
@@ -522,6 +539,7 @@ impl StrategyRuntime {
                 let validity_changed =
                     signal_validity_changed_for(signal_notifications, &slot.valuation);
                 let value_or_side_changed = force_all
+                    || first_books.contains(&slot.instrument)
                     || signal_value_dirty_for(signal_notifications, &slot.valuation)
                     || slot
                         .side_valuations()

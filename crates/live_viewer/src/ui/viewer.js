@@ -937,13 +937,13 @@ function renderStrategyRow(strategy) {
   const fairValue = strategy.pnl_mark_valid
     ? escapeHtml(formatMaybeNumber(strategy.fair_value))
     : `<span class="muted" title="PnL mark invalid">invalid</span>`;
-  // A strategy holds every Actor while any of its feeds is invalid: not yet
-  // seeded, stale (its data arriving too old), crossed (best bid above best
-  // ask), or gapped (messages lost on the way here). Name the feeds holding it.
-  const crossedFeeds = (strategy.feeds || []).filter(feed => feed.crossed === true).map(feed => feed.instrument);
+  // Staleness and gaps always hold the strategy. Only required books
+  // can hold it while crossed or unseeded. Older publishers require all books.
+  const requiredBooks = (strategy.feeds || []).filter(feed => feed.requires_book !== false);
+  const crossedFeeds = requiredBooks.filter(feed => feed.crossed === true).map(feed => feed.instrument);
   const staleFeeds = (strategy.feeds || []).filter(feed => feed.stale === true).map(feed => feed.instrument);
   const gappedFeeds = (strategy.feeds || []).filter(feed => feed.gapped === true).map(feed => feed.instrument);
-  const unseededFeeds = (strategy.feeds || [])
+  const unseededFeeds = requiredBooks
     .filter(feed => feed.valid === false && feed.stale !== true && feed.crossed !== true && feed.gapped !== true)
     .map(feed => feed.instrument);
   const feedsBadge = strategy.feeds_valid === false

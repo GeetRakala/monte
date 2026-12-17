@@ -721,7 +721,7 @@ pub enum ArchiveSource {
 
 /// What a feed does with its market data, beyond subscribing to it. Keyed by
 /// instrument so the feeds themselves stay generated.
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FeedSettings {
     /// How far from the midpoint a level venue's feed keeps book levels, in
@@ -744,6 +744,37 @@ pub struct FeedSettings {
     /// External archive channel subdirectory (implies `external` when source is omitted).
     #[serde(default)]
     pub archive_channel: Option<String>,
+    /// Whether the strategy needs this feed's book. While a book it needs is
+    /// unseeded (as an empty snapshot leaves it) or crossed, no Actor runs,
+    /// and a newly crossed one cancels every order
+    /// (docs/architecture/feed-validity.md). `false` is for a book the
+    /// strategy can quote without: its own venue's, which is empty when it
+    /// is the only maker, or a reference its signals fall back from. That
+    /// book holds no Actor back and cancels nothing. An Actor quoting its
+    /// instrument runs while it has no levels, against an empty book, once
+    /// the feed has shown some book, even an empty snapshot; until then only
+    /// that Actor waits. A stale or gapped feed still holds the strategy
+    /// either way. Defaults to `true`.
+    #[serde(default = "requires_book_by_default")]
+    pub requires_book: bool,
+}
+
+impl Default for FeedSettings {
+    fn default() -> Self {
+        Self {
+            max_book_depth_bps: None,
+            seeding_mode: None,
+            trades_lead_the_book: None,
+            caps_book_depth: None,
+            archive_source: None,
+            archive_channel: None,
+            requires_book: requires_book_by_default(),
+        }
+    }
+}
+
+fn requires_book_by_default() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -788,6 +819,12 @@ impl<'de> Deserialize<'de> for PnlMarkSignalConfig {
 }
 
 impl StrategyConfig {
+    /// Whether the strategy needs `instrument`'s book: see
+    /// [`FeedSettings::requires_book`].
+    pub fn feed_requires_book(&self, instrument: &InstrumentId) -> bool {
+        (self.feed_settings.get(instrument)).is_none_or(|settings| settings.requires_book)
+    }
+
     /// Whether the file still names `starting_position` or
     /// `starting_positions`. Validation has already rejected any value but 0;
     /// the field only needs deleting.

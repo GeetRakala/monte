@@ -18,6 +18,7 @@ FEED_SETTINGS_KEYS = frozenset(
         "seeding_mode",
         "trades_lead_the_book",
         "caps_book_depth",
+        "requires_book",
     }
 )
 
@@ -92,7 +93,7 @@ def validate_feed_settings(
                     f"{owner}.seeding_mode: must be one of {', '.join(FEED_SEEDING_MODES)}; "
                     f"got {mode!r}"
                 )
-        for flag in ("trades_lead_the_book", "caps_book_depth"):
+        for flag in ("trades_lead_the_book", "caps_book_depth", "requires_book"):
             if flag in settings and settings[flag] is not None:
                 value = settings[flag]
                 if not isinstance(value, bool):

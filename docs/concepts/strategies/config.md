@@ -7,7 +7,8 @@
 - **`feed_settings` sets per-instrument Engine feed policy**
   (`max_book_depth_bps`, `seeding_mode`, `trades_lead_the_book`,
   `caps_book_depth`) uniformly across `signal_sampling`, `strategy_simulation`,
-  and `monte_bot`.
+  and `monte_bot`, and says which books a Strategy can quote without
+  (`requires_book`).
 - **`trading_hours` gates quoting** in a named IANA time zone (e.g., US
   equities market hours) while keeping feeds and signals running.
 
@@ -223,6 +224,40 @@ archive a feed reads from:
 
 See [External Feeds & Archiving](../../operations/external-feeds.md) for the
 full external ingest, archiving, and replay workflow.
+
+### `requires_book`
+
+Whether the Strategy needs the feed's book. Default `true`: while the book is
+unseeded or crossed the Strategy runs no Actor, and a newly crossed book
+cancels every order ([Feed Validity](../../architecture/feed-validity.md)).
+
+Set `false` for a book the Strategy can quote without:
+
+- its own venue's book when it is the only maker there, which is empty
+  before its first quote and again whenever it cancels them all;
+- a reference book its Signals fall back from when it has none or it is
+  crossed, such as consolidated equity quotes.
+
+```json
+"feed_settings": {
+  "KURU2.MONUSDC": { "requires_book": false }
+}
+```
+
+Such a book never holds the Strategy back or cancels its orders for being
+unseeded or crossed. An Actor quoting its instrument runs while it has no
+levels, against an empty book, once the feed has shown some book, even a
+snapshot with no levels; until then that Actor alone waits, so it never
+quotes a book it has not seen. A stale or gapped feed still holds the
+Strategy. See [A book the strategy does not
+need](../../architecture/feed-validity.md#a-book-the-strategy-does-not-need).
+
+Unlike the feed policy overrides above, cases in a batch simulation may set
+`requires_book` differently for a shared feed: it decides what each Strategy
+waits for, not how the shared `MarketDataEngine` builds the book.
+
+A sample takes the setting but ignores it: signal sampling holds nothing for
+feed validity.
 
 ## Trading hours
 

@@ -528,6 +528,12 @@ pub struct Feed {
     subscriptions: FeedSubscriptions,
     valid: bool,
     seen_book_snapshot: bool,
+    /// Whether any book data has been applied: a snapshot, an empty one
+    /// included, or a level or order update. Unlike `has_book_data()`, which
+    /// says whether the book has levels now, this tells a feed that has shown
+    /// an empty book, which is known to be empty, from one that has shown
+    /// nothing yet.
+    book_data_received: bool,
     seen_finite_scalar: bool,
     /// Whether a finite scalar update may seed this feed when no book updates
     /// have arrived. Off by default; enabled only for scalar-only feeds with
@@ -558,6 +564,7 @@ impl Feed {
             subscriptions: FeedSubscriptions::default(),
             valid: false,
             seen_book_snapshot: false,
+            book_data_received: false,
             seen_finite_scalar: false,
             seed_on_scalar: false,
             level_updates: 0,
@@ -649,6 +656,7 @@ impl Feed {
             subscriptions: FeedSubscriptions::default(),
             valid,
             seen_book_snapshot: true,
+            book_data_received: true,
             seen_finite_scalar: false,
             seed_on_scalar: false,
             level_updates: 0,
@@ -814,6 +822,7 @@ impl Feed {
 
     /// What a level update does to the feed besides changing its level.
     fn record_level_update(&mut self, update: &BookUpdate) {
+        self.book_data_received = true;
         self.level_updates = self.level_updates.saturating_add(1);
         if self.level_updates_seed
             && self.level_updates_to_seed > 1
@@ -1026,6 +1035,7 @@ impl Feed {
     }
 
     pub fn apply_order_book_update(&mut self, update: &OrderBookUpdate) {
+        self.book_data_received = true;
         let book_update = &update.book_update;
         if let (Some(previous_side), Some(previous_price)) =
             (update.previous_order_side, update.previous_order_price)
@@ -1167,6 +1177,12 @@ impl Feed {
 
     pub fn has_book_data(&self) -> bool {
         !self.buy_book.levels().is_empty() || !self.sell_book.levels().is_empty()
+    }
+
+    /// Whether the feed has applied any book data, even a snapshot with no
+    /// levels. See `book_data_received`.
+    pub fn has_received_book_data(&self) -> bool {
+        self.book_data_received
     }
 
     /// Whether the book is complete enough to price against.
@@ -1794,6 +1810,44 @@ fn set_found_order_quantity(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An empty snapshot, a level update and an order update each count as
+    /// book data, and a book emptied after any of them stays known.
+    #[test]
+    fn a_feed_has_received_book_data_once_any_book_arrives() {
+        let unknown = Feed::new("KURU2.MONUSDC");
+        assert!(!unknown.has_received_book_data());
+
+        let empty = Feed::from_levels("KURU2.MONUSDC", Vec::new(), Vec::new());
+        assert!(empty.has_received_book_data(), "an empty snapshot is book data");
+        assert!(!empty.has_book_data());
+        assert!(!empty.is_valid());
+
+        let mut level = Feed::new("KURU2.MONUSDC");
+        level.apply_book_update(&BookUpdate::new(1, Side::Buy, 100.0, 0.0, 1.0));
+        assert!(level.has_received_book_data());
+
+        let mut batch = Feed::new("KURU2.MONUSDC");
+        batch.apply_multi_level_book_update(&MultiLevelBookUpdate::new(
+            1,
+            vec![BookUpdate::new(1, Side::Sell, 101.0, 0.0, 1.0)],
+        ));
+        assert!(batch.has_received_book_data());
+
+        let mut order = Feed::new("KURU2.MONUSDC");
+        order.apply_order_book_update(&OrderBookUpdate::new(
+            BookUpdate::new(1, Side::Buy, 100.0, 0.0, 2.0),
+            "1",
+            2.0,
+        ));
+        assert!(order.has_received_book_data());
+
+        let mut emptied = Feed::new("KURU2.MONUSDC");
+        emptied.apply_book_update(&BookUpdate::new(1, Side::Buy, 100.0, 0.0, 1.0));
+        emptied.apply_book_update(&BookUpdate::new(2, Side::Buy, 100.0, 1.0, 0.0));
+        assert!(!emptied.has_book_data());
+        assert!(emptied.has_received_book_data(), "an emptied book stays known");
+    }
 
     /// A book arriving whole, which is what a snapshot carries, is brought
     /// down to the cap at once rather than waiting for its next change. The

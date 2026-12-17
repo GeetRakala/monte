@@ -769,9 +769,7 @@ impl<V: LiveVenue> LiveRuntime<V> {
         })
     }
 
-    /// Report the feeds still waiting for their first snapshot, and the point
-    /// at which the last one arrives. The strategy quotes nothing until then,
-    /// so an operator watching a silent bot can see what is holding it.
+    /// Report when the strategy first meets its feed requirements.
     fn report_feed_validity(&mut self) {
         if self.feeds_valid {
             return;
@@ -779,12 +777,12 @@ impl<V: LiveVenue> LiveRuntime<V> {
         if self.runner.engine.feeds_valid() {
             self.feeds_valid = true;
             self.status_dirty = true;
-            println!("live feeds seeded: every feed has applied a snapshot");
+            println!("live feed requirements met");
         }
     }
 
     /// Appended to the periodic status line while the strategy is held back,
-    /// and empty once every feed is seeded.
+    /// and empty while all feed requirements are met.
     fn waiting_for_feeds_suffix(&self) -> String {
         let waiting = self
             .runner

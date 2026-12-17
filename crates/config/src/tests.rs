@@ -282,6 +282,28 @@ fn parses_feed_settings_with_zero_for_every_level() {
         config.feed_settings[&InstrumentId::from("COINBASE.MONUSD")].max_book_depth_bps,
         Some(0.0)
     );
+    assert!(
+        config.feed_settings[&InstrumentId::from("COINBASE.MONUSD")].requires_book,
+        "a strategy needs a feed's book unless its settings say otherwise"
+    );
+    assert!(FeedSettings::default().requires_book);
+}
+
+#[test]
+fn parses_feed_settings_for_a_feed_whose_book_is_not_required() {
+    let json = VALID_STRATEGY.replace(
+        "      \"pnl_monitor_params\": {",
+        "      \"feed_settings\": {\"COINBASE.MONUSD\": {\"requires_book\": false}},\n      \"pnl_monitor_params\": {",
+    );
+
+    let config = StrategyConfig::from_json(&json).expect("valid");
+
+    let coinbase = InstrumentId::from("COINBASE.MONUSD");
+    let settings = &config.feed_settings[&coinbase];
+    assert!(!settings.requires_book);
+    assert_eq!(settings.max_book_depth_bps, None);
+    assert!(!config.feed_requires_book(&coinbase));
+    assert!(config.feed_requires_book(&InstrumentId::from("OKX.MONUSDT")));
 }
 
 #[test]
