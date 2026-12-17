@@ -11,9 +11,9 @@ in the LiveViewer's own embedded faces, Inter and Roboto Mono
 - **Overview.** Fleet totals (net PnL, strategies needing attention, valid
   feeds, fills, volume), then alerts, then every strategy. PnL and volume
   are added up per quote currency, never across them. The table shows the
-  strategies reporting now (**Online**, the default), those also not in
-  `Stopped` mode (**Running**), or every one seen (**All**), as in the
-  LiveViewer. One **Filter** control narrows it by health and by instrument;
+  strategies reporting now (**Online**, the default), those online in
+  Normal or Reduce mode, excluding pauses and off hours (**Running**),
+  or every one seen (**All**). One **Filter** control narrows it by health and by instrument;
   it counts the filters that are on and its cross clears them.
 - **Alerts.** Every firing condition, worst and oldest first: telemetry lost
   or delayed, an invalid feed (crossed, gapped, stale), drawdown near the
@@ -27,14 +27,23 @@ in the LiveViewer's own embedded faces, Inter and Roboto Mono
   changes or clears. Acknowledged alerts fold into one line under the open
   ones, from where they can be undone. A strategy stopped on purpose or
   retired is the usual case.
-- **Strategies table** with four column views (Overview, Risk, Execution,
-  Markouts), sortable, with a five-minute PnL trend per row, narrowed by
-  market if wanted (search, `Only`, counts per market). Δ mid is each
+- **Strategies table.** Overview pairs submits with cancels and order
+  rejects with cancel rejects. Each pair sorts by the top number. Execution
+  exposes the individual counters. Drawdown stays available in Risk.
+  Narrow the table by market (search, `Only`, counts per market). Δ mid is each
   actor's fair value against its book's mid, one figure per value. With controls
   on, each row's mode can be changed from the table, behind the same
   confirmation as on the strategy page. Fleet totals leave out strategies
   that stopped reporting (the backend keeps them listed); their alert still
   counts.
+- **Columns → Customize columns…** starts from the current preset. Drag
+  the shown metrics into order or focus a grip, press Space, move with
+  the arrows and press Space again. Escape cancels a move. Hide a pair
+  to add its counters separately. Strategy, Status and Mode stay first.
+  Changes save locally as **Custom**. Switch between the four presets
+  and Custom without losing edits. **Restore defaults** clears Custom
+  and returns to Overview. A link with `columns=custom` uses the recipient's
+  own layout, falling back to Overview if they have none.
 - **Books under the table**: the selected strategy's traded books, so the
   fleet and one strategy's market are on one screen. The strategy is chosen
   in the card's header, or with `j` / `k` in the table; `b` folds the books
@@ -250,10 +259,9 @@ in the LiveViewer's own embedded faces, Inter and Roboto Mono
   notifications for new critical alerts, a strategy changing mode by itself
   and a lost connection can be turned on from the command menu; they are only
   sent while the tab is not in front.
-- **A strategy with an alert is never hidden**: the Online and Running views
-  only trim strategies with nothing open. This is the one way they differ
-  from the LiveViewer's views of the same name, which drop a strategy as
-  soon as its telemetry is not Online; their tooltips say so.
+- **Alerts cover the whole fleet.** Acknowledging an alert never changes
+  membership in Online or Running. Use All for stale, offline or unknown
+  telemetry, or to inspect the last snapshot while the feed is down.
 
 Markouts are shown as the strategy reports them: each fill marked to its
 instrument's markout mark (the microprice without our own orders, see
