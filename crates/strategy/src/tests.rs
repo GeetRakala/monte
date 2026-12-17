@@ -248,6 +248,55 @@ fn fills_update_quote_pnl() {
 }
 
 #[test]
+fn funding_counts_in_pnl_apart_from_fill_quote() {
+    let mut state = flat_state(DrawdownParams::new(0.0, 0.0));
+    state.apply_fill(Fill::new(Side::Buy, 100.0, 2.0, 0.0));
+    state.apply_funding(-1.5);
+    state.apply_funding(0.25);
+
+    assert_eq!(state.quote_pnl, -200.0);
+    assert_close(state.funding_quote, -1.25);
+    // Long 2 marked at its fill price: the fill nets to zero, the funding
+    // does not.
+    let metrics = mark_at(&mut state, 2.0, 0.0, fair_value(100.0, true), 0).unwrap();
+    assert_close(metrics.pnl, -1.25);
+    assert_close(state.pnl_from_position_value(200.0), -1.25);
+}
+
+#[test]
+fn funding_paid_enters_reduce_and_shutdown_modes() {
+    let mut state = flat_state(DrawdownParams::new(500.0, 1500.0));
+    assert_eq!(mark(&mut state, fair_value(100.0, true)).unwrap().pnl, 0.0);
+
+    state.apply_funding(-600.0);
+    let reduce = mark(&mut state, fair_value(100.0, true)).unwrap();
+    assert_eq!(reduce.mode, StrategyMode::ReducePosition);
+    assert_eq!(reduce.drawdown, 600.0);
+
+    state.apply_funding(-1000.0);
+    let shutdown = mark(&mut state, fair_value(100.0, true)).unwrap();
+    assert_eq!(shutdown.mode, StrategyMode::Stopped);
+    assert_eq!(shutdown.drawdown, 1600.0);
+    assert_eq!(state.quote_pnl, 0.0);
+}
+
+#[test]
+fn funding_received_raises_the_high_water_mark() {
+    let mut state = flat_state(DrawdownParams::new(500.0, 1500.0));
+    state.apply_funding(300.0);
+    let received = mark(&mut state, fair_value(100.0, true)).unwrap();
+    assert_eq!(received.pnl, 300.0);
+    assert_eq!(received.high_water_mark, 300.0);
+
+    // Paying it back is a drawdown from that mark.
+    state.apply_funding(-300.0);
+    let paid = mark(&mut state, fair_value(100.0, true)).unwrap();
+    assert_eq!(paid.pnl, 0.0);
+    assert_eq!(paid.drawdown, 300.0);
+    assert_eq!(paid.mode, StrategyMode::Normal);
+}
+
+#[test]
 fn runtime_global_gating_blocks_risk_increasing_intents_in_reduce_only() {
     let mut state = flat_state(DrawdownParams::new(500.0, 1500.0));
     state.mode = StrategyMode::ReducePosition;
