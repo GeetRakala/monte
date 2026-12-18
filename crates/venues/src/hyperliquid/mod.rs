@@ -38,7 +38,7 @@ mod signing;
 mod units;
 mod wire;
 
-pub use live::{HyperliquidLiveConfig, connect_hyperliquid_live_venue};
+pub use live::{DmsRefusalPolicy, HyperliquidLiveConfig, connect_hyperliquid_live_venue};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

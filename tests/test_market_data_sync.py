@@ -1018,6 +1018,66 @@ class MarketDataSyncTests(unittest.TestCase):
                 "hetzner:team-bucket/fal/catalog/v1/KURU/MONUSDC/default/2026-06-20/manifest.json",
             )
 
+    def test_fetch_partition_cli_fetches_the_segments_of_the_manifest_it_downloads(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            remote_manifest = root / "remote" / "COINBASE" / "MONUSD" / "default" / "2026-06-20" / "manifest.json"
+            first, second, third = (
+                f"coinbase/events/MON-USD/2026/06/20/{start}_{start + 100}.avro"
+                for start in (100, 200, 300)
+            )
+
+            def publish(relatives: list[str]) -> None:
+                self._write_manifest(
+                    remote_manifest,
+                    [
+                        {"path": relative, "source_stream": "events", "closed": True,
+                         "sha256": hashlib.sha256(relative.encode()).hexdigest()}
+                        for relative in relatives
+                    ],
+                )
+
+            def fake_rclone(argv: list[str]) -> subprocess.CompletedProcess[str]:
+                if argv[1] == "copyto" and argv[2].endswith("manifest.json"):
+                    self._write_file(Path(argv[-1]), remote_manifest.read_bytes())
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                if argv[1] == "copyto":
+                    targets = [Path(argv[-1])]
+                else:
+                    names = Path(argv[argv.index("--files-from-raw") + 1]).read_text().split()
+                    targets = [Path(argv[-1]) / name for name in names]
+                for target in targets:
+                    self._write_file(target, str(target.relative_to(root / "market_data")).encode())
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            def fetch(*extra: str) -> int:
+                output = io.StringIO()
+                with patch("monte.market_data.sync._run_checked", fake_rclone), contextlib.redirect_stdout(output):
+                    main([
+                        "fetch-partition", "--remote", "hetzner:team-bucket", "--colo", "fal",
+                        "--market-data-root", str(root / "market_data"), "--catalog-root", str(root / "catalog"),
+                        "--partition", "COINBASE/MONUSD/default/2026-06-20", "--execute", *extra,
+                    ])
+                return json.loads(output.getvalue())["completed_actions"]
+
+            self._write_file(root / "market_data/coinbase/events/MON-USD/legacy-market.json", b"{}")
+            # A fresh host has no manifest yet: one run fetches it and its segments.
+            publish([first])
+            self.assertEqual(fetch(), 2)
+            self.assertTrue((root / "market_data" / first).exists())
+            # A refresh fetches both new segments in one batch.
+            publish([first, second, third])
+            self.assertEqual(fetch("--refresh-manifest"), 3)
+            self.assertTrue((root / "market_data" / second).exists())
+            self.assertTrue((root / "market_data" / third).exists())
+
+            # A refresh can replace a broken cache without reading it first.
+            cached = root / "catalog" / remote_manifest.relative_to(root / "remote")
+            cached.write_text("{")
+            self.assertEqual(fetch("--refresh-manifest"), 1)
+            self.assertEqual(cached.read_bytes(), remote_manifest.read_bytes())
+            self.assertEqual(fetch(), 0)
+
     def test_execute_fetch_plan_verifies_checksum(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

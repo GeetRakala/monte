@@ -297,7 +297,7 @@ impl Quoter {
         if resting_edge_bps < cancel_outward_edge_bps
             || (resting_edge_bps > cancel_inward_edge_bps
                 && improves_quote(side, resting.price, desired_price))
-            || resting.quantity > desired_quantity
+            || resting.remaining_quantity > desired_quantity
         {
             self.reprice_side(
                 ctx,
@@ -364,10 +364,9 @@ impl Quoter {
         desired_quantity: f64,
         intents: &mut Vec<OrderIntent>,
     ) {
-        if self.price_change_mode == QuoterPriceChangeMode::Modify
-            && !(self.post_only && post_only_price_crosses_book(ctx, side, desired_price))
+        if !(self.post_only && post_only_price_crosses_book(ctx, side, desired_price))
             && same_grid_value(resting.price, desired_price)
-            && same_grid_value(resting.quantity, desired_quantity)
+            && same_grid_value(resting.remaining_quantity, desired_quantity)
         {
             return;
         }
@@ -521,7 +520,8 @@ fn same_grid_value(a: f64, b: f64) -> bool {
 }
 
 fn same_quote(order: &RestingOrder, desired_price: f64, desired_quantity: f64) -> bool {
-    nearly_equal(order.price, desired_price) && nearly_equal(order.quantity, desired_quantity)
+    nearly_equal(order.price, desired_price)
+        && nearly_equal(order.remaining_quantity, desired_quantity)
 }
 
 fn nearly_equal(left: f64, right: f64) -> bool {

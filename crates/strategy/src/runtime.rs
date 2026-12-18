@@ -927,22 +927,22 @@ fn working_sell_quantity_of(orders: &[RestingOrder]) -> f64 {
             let id = match &order.modify_group {
                 Some(ModifyGroup::Shared(root)) => root,
                 Some(ModifyGroup::AwaitingFill) => {
-                    pending += order.quantity;
+                    pending += order.remaining_quantity;
                     continue;
                 }
                 None => &order.internal_order_id,
             };
             let largest = groups.entry(id).or_insert(0.0_f64);
-            *largest = largest.max(order.quantity);
+            *largest = largest.max(order.remaining_quantity);
         }
         return pending + groups.values().sum::<f64>();
     }
-    let total: f64 = sells().map(|order| order.quantity).sum();
+    let total: f64 = sells().map(|order| order.remaining_quantity).sum();
     let overlap: f64 = sells()
         .filter_map(|child| {
             let parent_id = child.parent_internal_order_id.as_ref()?;
             let parent = sells().find(|order| &order.internal_order_id == parent_id)?;
-            Some(parent.quantity.min(child.quantity))
+            Some(parent.remaining_quantity.min(child.remaining_quantity))
         })
         .sum();
     total - overlap
@@ -955,7 +955,7 @@ fn short_exposure(position: f64, working_sell_quantity: f64) -> f64 {
 fn preferred_resting_quantity(slot: &ActorSlot, side: Side) -> Option<f64> {
     let order = preferred_resting_order(&slot.resting_orders, side)?;
     let Some(ModifyGroup::Shared(root)) = &order.modify_group else {
-        return Some(order.quantity);
+        return Some(order.remaining_quantity);
     };
     // The existing exposure already includes the largest version.
     Some(
@@ -965,8 +965,8 @@ fn preferred_resting_quantity(slot: &ActorSlot, side: Side) -> Option<f64> {
                 other.modify_group == order.modify_group
                     || (other.modify_group.is_none() && &other.internal_order_id == root)
             })
-            .map(|other| other.quantity)
-            .fold(order.quantity, f64::max),
+            .map(|other| other.remaining_quantity)
+            .fold(order.remaining_quantity, f64::max),
     )
 }
 

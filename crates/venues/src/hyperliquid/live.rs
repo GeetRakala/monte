@@ -24,7 +24,7 @@
 //! cannot rule out a late placement. Each startup
 //! reconciles visible orders and the current position afresh.
 //! Startup also arms Hyperliquid's `scheduleCancel` dead-man switch
-//! (when the account meets Hyperliquid's volume threshold), refreshes it on
+//! unless disabled by configuration or a permitted refusal, refreshes it on
 //! the heartbeat loop, and disarms it only after a clean sweep with no
 //! pending reconciliation.
 
@@ -48,8 +48,10 @@ use monte_core::InstrumentId;
 use monte_execution::{ExecutionError, OrderEvent};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Mutex;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, MissedTickBehavior, sleep};
@@ -82,11 +84,38 @@ const CANCEL_ALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 type DeadManRefreshFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 
-/// Hyperliquid rejects `scheduleCancel` on accounts below $1M cumulative
-/// volume. When this specific error occurs at startup, disable the dead-man
-/// switch with a warning rather than blocking low-volume/testnet accounts.
-fn is_volume_gate_error(error: &str) -> bool {
-    error.to_ascii_lowercase().contains("enough volume traded")
+/// How the session manages the Hyperliquid dead-man switch at startup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DmsRefusalPolicy {
+    /// Require a successful arm.
+    Strict,
+    /// By default, tolerate explicit volume and request budget refusals.
+    /// Remember them for later sessions on the same network and account.
+    Warn,
+    /// Never send scheduleCancel for this session.
+    Off,
+}
+
+impl DmsRefusalPolicy {
+    fn from_env() -> Self {
+        match std::env::var("MONTE_HL_DMS_REFUSAL_POLICY").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("warn") => Self::Warn,
+            Ok("off") => Self::Off,
+            _ => Self::Strict,
+        }
+    }
+}
+
+// The account is the normalized traded address, which can differ from the signer.
+static DMS_REFUSALS: Mutex<BTreeSet<(bool, String)>> = Mutex::new(BTreeSet::new());
+
+fn is_dms_refusal(reply: &Value) -> bool {
+    reply["status"] == "err"
+        && reply["response"].as_str().is_some_and(|reason| {
+            let reason = reason.to_ascii_lowercase();
+            reason.contains("enough volume traded")
+                || reason.contains("too many cumulative requests")
+        })
 }
 
 /// Everything the venue needs to trade one Hyperliquid main-dex perp or HIP-4
@@ -112,6 +141,12 @@ pub struct HyperliquidLiveConfig {
     /// on the account, so every order is margined at it. Must be `None` for
     /// fully-collateralized HIP-4 outcomes.
     pub leverage: Option<u32>,
+    /// Skip the startup arm and run this session without the dead-man switch
+    /// regardless of the refusal policy.
+    pub skip_dead_man_arm: bool,
+    /// Pin the dead-man-switch refusal policy for this venue; `None` resolves
+    /// from env `MONTE_HL_DMS_REFUSAL_POLICY` at session build (default `warn`).
+    pub dms_refusal_policy: Option<DmsRefusalPolicy>,
 }
 
 /// Check the account, open the session, and start the venue. Sends no order.
@@ -243,21 +278,9 @@ fn start(
     sweep(&mut orders)?;
     let dms_enabled = runtime.block_on(async {
         orders.set_position(rest.position(&orders).await?);
-        match rest
-            .schedule_cancel(&mut orders, Some(DEAD_MAN_SWITCH_TIMEOUT))
+        rest.arm_at_startup(&mut orders, &config)
             .await
-        {
-            Ok(()) => Ok(true),
-            Err(error) if is_volume_gate_error(&error) => {
-                eprintln!(
-                    "WARNING: Hyperliquid dead-man switch disabled because account is below \
-                     Hyperliquid's cumulative volume threshold ({error}); relying on process \
-                     liveness and alerting"
-                );
-                Ok(false)
-            }
-            Err(error) => Err(format!("cannot arm Hyperliquid dead-man switch: {error}")),
-        }
+            .map_err(|error| format!("cannot arm Hyperliquid dead-man switch: {error}"))
     })?;
     Ok(Session {
         settling_orders: false,
@@ -797,7 +820,10 @@ impl Rest {
 
     /// Post an already-signed `/exchange` body and check `"status": "ok"`.
     async fn send_exchange_body(&self, body: String) -> Result<Value, String> {
-        let reply = self.post("exchange", body).await?;
+        Self::exchange_response(self.post("exchange", body).await?)
+    }
+
+    fn exchange_response(reply: Value) -> Result<Value, String> {
         if reply["status"] != "ok" {
             return Err(format!(
                 "Hyperliquid refused the action: {}",
@@ -818,6 +844,38 @@ impl Rest {
         self.send_exchange_body(body).await
     }
 
+    async fn arm_at_startup(
+        &self,
+        orders: &mut HyperliquidOrders,
+        config: &HyperliquidLiveConfig,
+    ) -> Result<bool, String> {
+        let policy = config
+            .dms_refusal_policy
+            .unwrap_or_else(DmsRefusalPolicy::from_env);
+        if config.skip_dead_man_arm || policy == DmsRefusalPolicy::Off {
+            return Ok(false);
+        }
+        let key = (config.mainnet, self.account.clone());
+        if policy == DmsRefusalPolicy::Warn && DMS_REFUSALS.lock().unwrap().contains(&key) {
+            return Ok(false);
+        }
+        // Transport and decoding errors can include the response body. Only a
+        // decoded exchange refusal may disable the switch.
+        let reply = self
+            .schedule_cancel_reply(orders, Some(DEAD_MAN_SWITCH_TIMEOUT))
+            .await?;
+        if policy == DmsRefusalPolicy::Warn && is_dms_refusal(&reply) {
+            DMS_REFUSALS.lock().unwrap().insert(key);
+            eprintln!(
+                "WARNING: Hyperliquid dead-man switch disabled for account {} after scheduleCancel refusal: {}",
+                self.account, reply["response"]
+            );
+            return Ok(false);
+        }
+        Self::exchange_response(reply)?;
+        Ok(true)
+    }
+
     /// Arm (`Some(timeout)`) or disarm (`None`) Hyperliquid's `scheduleCancel`
     /// dead-man switch.
     pub(super) async fn schedule_cancel(
@@ -825,11 +883,18 @@ impl Rest {
         orders: &mut HyperliquidOrders,
         timeout: Option<Duration>,
     ) -> Result<(), String> {
-        let trigger_ms =
-            timeout.map(|d| (now_timestamp_ns() / 1_000_000).saturating_add(d.as_millis() as u64));
-        self.exchange(orders, schedule_cancel_action(trigger_ms))
-            .await
-            .map(|_| ())
+        Self::exchange_response(self.schedule_cancel_reply(orders, timeout).await?).map(|_| ())
+    }
+
+    async fn schedule_cancel_reply(
+        &self,
+        orders: &mut HyperliquidOrders,
+        timeout: Option<Duration>,
+    ) -> Result<Value, String> {
+        let now = now_timestamp_ns();
+        let trigger_ms = timeout.map(|d| (now / 1_000_000).saturating_add(d.as_millis() as u64));
+        let body = orders.exchange_body(schedule_cancel_action(trigger_ms), now)?;
+        self.post("exchange", body).await
     }
 
     /// The market's units and optional mid price (perps only), after checking
