@@ -1070,7 +1070,8 @@ fn resting_order_from_live_order(order: &LiveOrder) -> RestingOrder {
         internal_order_id: order.internal_order_id.clone(),
         side: order.side,
         price: order.price,
-        quantity: order.remaining_quantity,
+        remaining_quantity: order.remaining_quantity,
+        filled_quantity: order.filled_quantity,
         status: actor_order_status(order.status),
         parent_internal_order_id: order.parent_internal_order_id.clone(),
         modify_group: if order.status == OrderStatus::PendingFill

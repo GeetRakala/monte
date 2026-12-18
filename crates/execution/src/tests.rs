@@ -208,7 +208,8 @@ fn modify_cancels_the_parent_and_submits_a_new_order() {
                 internal_order_id: parent.clone(),
                 side: Side::Buy,
                 price: 99.5,
-                quantity: 10.0,
+                remaining_quantity: 10.0,
+                filled_quantity: 0.0,
                 status: ActorOrderStatus::PendingCancel,
                 parent_internal_order_id: None,
                 modify_group: None,
@@ -217,7 +218,8 @@ fn modify_cancels_the_parent_and_submits_a_new_order() {
                 internal_order_id: child.clone(),
                 side: Side::Buy,
                 price: 99.25,
-                quantity: 6.0,
+                remaining_quantity: 6.0,
+                filled_quantity: 0.0,
                 status: ActorOrderStatus::PendingSubmit,
                 parent_internal_order_id: Some(parent.clone()),
                 modify_group: None,
@@ -247,7 +249,8 @@ fn modify_cancels_the_parent_and_submits_a_new_order() {
             internal_order_id: child,
             side: Side::Buy,
             price: 99.25,
-            quantity: 6.0,
+            remaining_quantity: 6.0,
+            filled_quantity: 0.0,
             status: ActorOrderStatus::Resting,
             parent_internal_order_id: Some(parent),
             modify_group: None,
@@ -1405,7 +1408,8 @@ fn cancel_rejected_as_already_filled_waits_for_the_fill() {
             internal_order_id: bid.clone(),
             side: Side::Buy,
             price: 99.5,
-            quantity: 10.0,
+            remaining_quantity: 10.0,
+            filled_quantity: 0.0,
             status: ActorOrderStatus::PendingCancel,
             parent_internal_order_id: None,
             modify_group: None,
@@ -2026,7 +2030,8 @@ fn resting_orders_exclude_iocs_and_completed_orders() {
             internal_order_id: InternalOrderId::from("Strategy:test|Quoter:q1|buy|1"),
             side: Side::Buy,
             price: 99.5,
-            quantity: 10.0,
+            remaining_quantity: 10.0,
+            filled_quantity: 0.0,
             status: ActorOrderStatus::Resting,
             parent_internal_order_id: None,
             modify_group: None,
@@ -2084,12 +2089,38 @@ fn terminal_gtc_orders_are_removed_from_resting_lookups() {
             internal_order_id: InternalOrderId::from("Strategy:test|Quoter:q1|buy|2"),
             side: Side::Buy,
             price: 99.0,
-            quantity: 4.0,
+            remaining_quantity: 4.0,
+            filled_quantity: 0.0,
             status: ActorOrderStatus::PendingSubmit,
             parent_internal_order_id: None,
             modify_group: None,
         }]
     );
+}
+
+#[test]
+fn resting_order_reports_cumulative_filled_and_remaining_quantity() {
+    let mut manager = manager_with_live_bid();
+    let actor = ActorId::from("Quoter:q1");
+    let instrument = InstrumentId::from("KURU1.MONUSDC");
+    let bid = InternalOrderId::from("Strategy:test|Quoter:q1|buy|1");
+
+    let quantities = |manager: &OrderManager| {
+        let orders = manager.resting_orders_for(&actor, &instrument);
+        assert_eq!(orders.len(), 1);
+        (orders[0].remaining_quantity, orders[0].filled_quantity)
+    };
+    assert_eq!(quantities(&manager), (10.0, 0.0));
+
+    manager
+        .apply_order_event(bid_fill(120, &bid, "fill-1", 3.0))
+        .unwrap();
+    assert_eq!(quantities(&manager), (7.0, 3.0));
+
+    manager
+        .apply_order_event(bid_fill(130, &bid, "fill-2", 2.5))
+        .unwrap();
+    assert_eq!(quantities(&manager), (4.5, 5.5));
 }
 
 fn manager_with_live_bid() -> OrderManager {
