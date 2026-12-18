@@ -54,6 +54,7 @@ mod feed;
 mod market;
 mod plan;
 mod rng;
+mod safety;
 mod venue;
 mod world;
 
@@ -225,6 +226,13 @@ fn check(plan: &Plan, determinism: bool) -> Result<(), String> {
         problems.push(format!(
             "{} book-truth violation(s): {preview}",
             run.book_truth_violations.len()
+        ));
+    }
+    if !run.safety_violations.is_empty() {
+        let preview = run.safety_violations[..run.safety_violations.len().min(5)].join(", ");
+        problems.push(format!(
+            "{} safety violation(s): {preview}",
+            run.safety_violations.len()
         ));
     }
     if determinism {
