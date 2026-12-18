@@ -106,6 +106,15 @@ test("tick labels never repeat at small steps", () => {
   assert.equal(formatChartTick(-1e-12, 0.005), "0.000");
 });
 
+test("tick labels show the value of their gridline", () => {
+  const { niceTicks, formatChartTick } = charts();
+  for (const [min, max] of [[0, 12], [-0.6, 0.5], [-0.011, 0], [0, 0.0000049]]) {
+    const ticks = Array.from(niceTicks(min, max));
+    const labels = ticks.map(tick => formatChartTick(tick, ticks[1] - ticks[0]));
+    ticks.forEach((tick, i) => assert.ok(Math.abs(Number(labels[i]) - tick) < 1e-9, `${labels} for ${ticks}`));
+  }
+});
+
 test("past the capacity, live points coarsen the way the server does", () => {
   const context = page({ session_id: "run-1", sample_interval_ms: 5000, capacity: 4, horizons_seconds: [0, 1], points: [] });
   for (const [index, seconds] of [100, 105, 110, 115, 120].entries()) {
