@@ -1789,6 +1789,7 @@ function drawVisibleMarketCharts() {
       compact,
       hover: marketChartHover.get(inst) || null,
       formatPrice,
+      formatQuantity,
       domMapper,
       showOrders: marketShowOrders,
     });

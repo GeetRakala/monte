@@ -468,7 +468,7 @@ function marketPriceTicks(yMin, yMax, tickSize, plotH) {
 }
 
 function drawMarketCanvas(canvas, tooltipEl, opts) {
-  const { entry, stratId, windowMs, nowMs, compact, hover, formatPrice, domMapper, showOrders = true } = opts;
+  const { entry, stratId, windowMs, nowMs, compact, hover, formatPrice, formatQuantity, domMapper, showOrders = true } = opts;
   if (!canvas || !entry) return;
   const rect = canvas.getBoundingClientRect();
   if (rect.width < 10 || rect.height < 10) return;
@@ -777,7 +777,7 @@ function drawMarketCanvas(canvas, tooltipEl, opts) {
         const tolMs = Math.max(1000, windowMs * 0.015);
         const nearFills = fillStore.events.filter(f => Math.abs(f.t - hoverT) <= tolMs);
         if (nearFills.length > 0) {
-          lines.push(`Fills: ${nearFills.map(f => `${f.side === "buy" ? "▲" : "▼"}${f.qty}@${formatPrice(f.price)}`).join(", ")}`);
+          lines.push(`Fills: ${nearFills.map(f => `${f.side === "buy" ? "▲" : "▼"}${formatQuantity(f.qty)}@${formatPrice(f.price)}`).join(", ")}`);
         }
       }
       tooltipEl.textContent = lines.join("\n");

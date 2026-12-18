@@ -141,3 +141,33 @@ test("a chart with more values than a call takes as arguments renders", () => {
   const [, y0, y1] = svg.match(/data-y0="([^"]+)" data-y1="([^"]+)"/).map(Number);
   assert.ok(y0 <= -50 && y1 >= 54, `the axis covers every line: ${y0}..${y1}`);
 });
+
+test("the market chart tooltip formats fill sizes like the ladder does", () => {
+  const context = vm.createContext({
+    window: { devicePixelRatio: 1 },
+    document: { documentElement: {} },
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+  });
+  vm.runInContext(chartSource, context);
+  const history = new context.window.MarketChartHistory();
+  const helpers = {
+    canonicalInstrument: value => String(value || "").trim().toUpperCase(),
+    strategyTelemetryStatus: () => ({ label: "Online" }),
+    finiteOrNull: value => (value == null || !Number.isFinite(Number(value)) ? null : Number(value)),
+  };
+  const book = { instrument: "TEST.BTCUSD", bids: [{ price: 99, quantity: 1 }], asks: [{ price: 101, quantity: 1 }] };
+  const strategy = filled => ({ strategy_id: "Strategy:s", timestamp_ns: 0, actors: [], active_orders: [{
+    internal_order_id: "o1", instrument: "TEST.BTCUSD", side: "buy", price: 99, quantity: 1,
+    remaining_quantity: 1 - filled, filled_quantity: filled, status: "resting", updated_timestamp: 0,
+  }] });
+  // One resting buy fills 0.1, then 0.3 more; 0.4 - 0.1 is 0.30000000000000004 in floating point.
+  history.recordSnapshot(1_000_000, new Map([["TEST.BTCUSD", book]]), new Map([["s", strategy(0.1)]]), helpers);
+  history.recordSnapshot(1_001_000, new Map([["TEST.BTCUSD", book]]), new Map([["s", strategy(0.4)]]), helpers);
+  const canvas = { getBoundingClientRect: () => ({ width: 400, height: 200 }), getContext: () => new Proxy({}, { get: () => () => {} }) };
+  const tooltip = { hidden: true, textContent: "" };
+  context.window.drawMarketCanvas(canvas, tooltip, {
+    entry: history.byInstrument.get("TEST.BTCUSD"), stratId: "Strategy:s", windowMs: 60_000, nowMs: 1_001_000,
+    hover: { xFrac: 1 }, formatPrice: String, formatQuantity: value => value.toFixed(2), domMapper: null,
+  });
+  assert.match(tooltip.textContent, /Fills: ▲0\.10@99, ▲0\.30@99/);
+});
