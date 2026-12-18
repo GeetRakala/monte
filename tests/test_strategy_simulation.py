@@ -157,6 +157,35 @@ class StrategySimulationTests(unittest.TestCase):
             )
         self.assertAlmostEqual(summary["closed_usd"] + mark_value, summary["pnl"])
 
+    def test_simulator_requires_submit_and_cancel_latencies(self) -> None:
+        instrument = "KURU2.MONUSDC"
+        for field in ("submit_latency_to_md_ms", "cancel_latency_to_md_ms"):
+            with self.subTest(field=field):
+                kwargs = dict(submit_latency_to_md_ms=0, cancel_latency_to_md_ms=0)
+                del kwargs[field]
+                with self.assertRaisesRegex(TypeError, field):
+                    SimulatorConfig(instrument, **kwargs)
+                with self.assertRaisesRegex(ValueError, field):
+                    SimulatorConfig(instrument, **kwargs, **{field: None})
+        payload = SimulatorConfig(instrument, 0, 0).to_dict()
+        self.assertEqual(payload["submit_latency_to_md_ms"], 0)
+        self.assertEqual(payload["cancel_latency_to_md_ms"], 0)
+
+    def test_raw_simulation_rejects_missing_cancel_latency(self) -> None:
+        if shutil.which("cargo") is None and not os.environ.get("MONTE_STRATEGY_SIMULATION_BINARY"):
+            self.skipTest("cargo is required to run the Rust simulation backend")
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            simulation = self._simulation(SimulationOutput(root))
+            simulation.strategy_json_path.write_text(simulation.strategy.to_json())
+            payload = simulation.to_dict()
+            del payload["simulator"]["cancel_latency_to_md_ms"]
+            config = root / "simulation.json"
+            config.write_text(json.dumps(payload))
+            result = run_strategy_simulation_binary(config, self.REPO_ROOT)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("cancel_latency_to_md_ms", result.stderr)
+
     def test_strategy_simulation_serializes_runtime_spec(self) -> None:
         simulation = self._simulation(SimulationOutput(Path("/tmp"), {"fills", "states"}))
 
@@ -191,20 +220,20 @@ class StrategySimulationTests(unittest.TestCase):
             "Midpoint:28a51140ae0ab274",
         )
         self.assertEqual(
-            SimulatorConfig("KURU1.MONUSDC", modify_latency_to_md_ms=125).to_dict()[
+            SimulatorConfig("KURU1.MONUSDC", 0, 0, modify_latency_to_md_ms=125).to_dict()[
                 "modify_latency_to_md_ms"
             ],
             125,
         )
         self.assertEqual(
             SimulatorConfig(
-                "HELLOTRADE.BTCUSDCP", level_cancel_ahead_exponent=1.5
+                "HELLOTRADE.BTCUSDCP", 0, 0, level_cancel_ahead_exponent=1.5
             ).to_dict()["level_cancel_ahead_exponent"],
             1.5,
         )
         self.assertEqual(
             SimulatorConfig(
-                "BYBIT.BTCUSDTP", clock="venue", response_latency_ms=5
+                "BYBIT.BTCUSDTP", 0, 0, clock="venue", response_latency_ms=5
             ).to_dict(),
             {
                 "instrument": "BYBIT.BTCUSDTP",
@@ -216,12 +245,12 @@ class StrategySimulationTests(unittest.TestCase):
             },
         )
         self.assertEqual(
-            SimulatorConfig("LIGHTER.BTCUSDCP", account_type="standard").to_dict()[
+            SimulatorConfig("LIGHTER.BTCUSDCP", 0, 0, account_type="standard").to_dict()[
                 "account_type"
             ],
             "standard",
         )
-        self.assertNotIn("account_type", SimulatorConfig("LIGHTER.BTCUSDCP").to_dict())
+        self.assertNotIn("account_type", SimulatorConfig("LIGHTER.BTCUSDCP", 0, 0).to_dict())
 
     def test_simulation_fee_overrides_belong_to_the_spec(self) -> None:
         simulation = self._simulation(SimulationOutput(Path("/tmp")))
@@ -315,7 +344,7 @@ class StrategySimulationTests(unittest.TestCase):
                 market_data_root=self.FIXTURES / "market_data",
                 start_ns=self.START_NS,
                 end_ns=self.END_NS,
-                simulator=SimulatorConfig("KURU2.MONUSDC"),
+                simulator=SimulatorConfig("KURU2.MONUSDC", 0, 0),
                 instruments=["KURU2.MONUSDC", "COINBASE.MONUSD"],
                 tick_sizes={"KURU2.MONUSDC": 0.000001},
                 config_json=root / "simulation.json",
@@ -396,8 +425,8 @@ class StrategySimulationTests(unittest.TestCase):
             end_ns=self.END_NS,
             output=SimulationOutput(Path("/tmp")),
             simulator=[
-                SimulatorConfig("KURU1.MONUSDC"),
-                SimulatorConfig("CRYSTAL.MONUSDC"),
+                SimulatorConfig("KURU1.MONUSDC", 0, 0),
+                SimulatorConfig("CRYSTAL.MONUSDC", 0, 0),
             ],
             instruments=["COINBASE.MONUSD", "KURU1.MONUSDC", "CRYSTAL.MONUSDC"],
             tick_sizes={"KURU1.MONUSDC": 0.000001, "CRYSTAL.MONUSDC": 0.000001},
@@ -498,8 +527,8 @@ class StrategySimulationTests(unittest.TestCase):
                 end_ns=end_ns,
                 output=SimulationOutput(Path(tmpdir)),
                 simulator=[
-                    SimulatorConfig("KURU2.MONUSDC"),
-                    SimulatorConfig("COINBASE.MONUSD"),
+                    SimulatorConfig("KURU2.MONUSDC", 0, 0),
+                    SimulatorConfig("COINBASE.MONUSD", 0, 0),
                 ],
                 instruments=["KURU2.MONUSDC", "COINBASE.MONUSD"],
                 tick_sizes={"KURU2.MONUSDC": 0.000001, "COINBASE.MONUSD": 0.0001},
