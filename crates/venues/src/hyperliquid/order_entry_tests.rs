@@ -1,3 +1,4 @@
+use super::DmsRefusalPolicy;
 use super::live::{
     HyperliquidLiveConfig, RecoveryLimits, schedule_cancel_action, spawn_live_venue_with,
     spawn_live_venue_with_heartbeat,
@@ -2859,6 +2860,12 @@ impl Drop for RouteHold<'_> {
     }
 }
 
+fn warn_config(socket: &MockSocket, api: &MockApi) -> HyperliquidLiveConfig {
+    let mut config = live_config(socket, api);
+    config.dms_refusal_policy = Some(DmsRefusalPolicy::Warn);
+    config
+}
+
 fn live_config(socket: &MockSocket, api: &MockApi) -> HyperliquidLiveConfig {
     HyperliquidLiveConfig {
         instrument: instrument(),
@@ -2870,6 +2877,8 @@ fn live_config(socket: &MockSocket, api: &MockApi) -> HyperliquidLiveConfig {
         private_key_hex: KEY.to_owned(),
         account: None,
         leverage: Some(5),
+        skip_dead_man_arm: false,
+        dms_refusal_policy: Some(DmsRefusalPolicy::Strict),
     }
 }
 
@@ -3592,6 +3601,7 @@ fn dropping_the_venue_with_orders_open_cancels_them() {
 /// rests, and its cancel lands. Needs a funded testnet account's key in
 /// `HYPERLIQUID_TESTNET_KEY`. Run with
 /// `cargo test -p monte-venues -- --ignored hyperliquid_testnet`.
+/// Set `MONTE_HL_DMS_REFUSAL_POLICY=strict` to require the dead-man switch.
 #[test]
 #[ignore = "trades on the Hyperliquid testnet"]
 fn hyperliquid_testnet_takes_our_signed_orders_and_cancels() {
@@ -3606,6 +3616,8 @@ fn hyperliquid_testnet_takes_our_signed_orders_and_cancels() {
         private_key_hex: key.clone(),
         account: std::env::var("HYPERLIQUID_TESTNET_ACCOUNT").ok(),
         leverage: Some(2),
+        skip_dead_man_arm: false,
+        dms_refusal_policy: None,
     };
     let mut venue = spawn_live_venue_with(
         config,
@@ -3635,6 +3647,7 @@ fn hyperliquid_testnet_takes_our_signed_orders_and_cancels() {
 /// modify is unanswered still lands on it. Needs a funded testnet account's
 /// key in `HYPERLIQUID_TESTNET_KEY`. Run with
 /// `cargo test -p monte-venues -- --ignored hyperliquid_testnet_takes_our_modifies`.
+/// Set `MONTE_HL_DMS_REFUSAL_POLICY=strict` to require the dead-man switch.
 #[test]
 #[ignore = "trades on the Hyperliquid testnet"]
 fn hyperliquid_testnet_takes_our_modifies() {
@@ -3649,6 +3662,8 @@ fn hyperliquid_testnet_takes_our_modifies() {
         private_key_hex: key.clone(),
         account: std::env::var("HYPERLIQUID_TESTNET_ACCOUNT").ok(),
         leverage: Some(2),
+        skip_dead_man_arm: false,
+        dms_refusal_policy: None,
     };
     let mut venue = spawn_live_venue_with(
         config,
@@ -3715,6 +3730,8 @@ fn hyperliquid_testnet_takes_our_modifies() {
 /// - `HYPERLIQUID_LIVE_KEY`: funded account private key (required)
 /// - `HYPERLIQUID_LIVE_COIN`: e.g. `#719740` (required)
 /// - `HYPERLIQUID_LIVE_INSTRUMENT`: e.g. `HYPERLIQUID.OUTCOME.71974_YES` (required)
+/// - `MONTE_HL_DMS_REFUSAL_POLICY`: defaults to `warn`. Use `strict` to require
+///   the dead-man switch or `off` to skip it entirely.
 /// - `HYPERLIQUID_LIVE_MAINNET`: `"true"` for mainnet, otherwise testnet
 /// - `HYPERLIQUID_LIVE_ACCOUNT`: optional master account address if using API wallet
 /// - `HYPERLIQUID_LIVE_FILL_BUY_PX` / `HYPERLIQUID_LIVE_FILL_SELL_PX`: optional IOC round-trip prices
@@ -3766,6 +3783,8 @@ fn hyperliquid_live_hip4_outcome_orders_modifies_and_cancels() {
         private_key_hex: key,
         account,
         leverage: None,
+        skip_dead_man_arm: false,
+        dms_refusal_policy: None,
     };
     let mut venue = spawn_live_venue_with(config, signer, RecoveryLimits::default()).unwrap();
 
@@ -4052,8 +4071,11 @@ fn dead_man_switch_volume_gate_disables_switch_without_aborting_startup() {
         }),
     );
     let signer = HyperliquidSigner::new(KEY, true).unwrap();
+    let mut config = warn_config(&socket, &api);
+    // Keep this refusal independent of the sticky request budget test.
+    config.account = Some(format!("0x{:040x}", 1));
     let mut venue = spawn_live_venue_with_heartbeat(
-        live_config(&socket, &api),
+        config,
         signer,
         RecoveryLimits::default(),
         Duration::from_millis(60),
@@ -4071,6 +4093,190 @@ fn dead_man_switch_volume_gate_disables_switch_without_aborting_startup() {
         api.route_count("exchange:scheduleCancel"),
         1,
         "volume-gated account must not send periodic refreshes or shutdown disarm"
+    );
+}
+
+#[test]
+fn warn_policy_sticky_refusal_never_re_attempts_the_arm() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    api.reply(
+        "exchange:scheduleCancel",
+        json!({
+            "status": "err",
+            "response": "Too many cumulative requests sent (10001 > 10000) for cumulative volume traded $0.00. Place taker orders to free up 1 request per USDC traded."
+        }),
+    );
+    let venue = spawn_live_venue_with_heartbeat(
+        warn_config(&socket, &api),
+        HyperliquidSigner::new(KEY, true).unwrap(),
+        RecoveryLimits::default(),
+        Duration::from_millis(60),
+    )
+    .unwrap();
+    // The first refusal is remembered for this account and network.
+    let _attempt = api.expect_action("scheduleCancel");
+    thread::sleep(Duration::from_millis(140)); // across heartbeats: no refreshes
+    drop(venue);
+    // A later session build in the same process: the refusal is sticky, the
+    // arm is not re-attempted, the session still opens and stays healthy.
+    let socket2 = MockSocket::start();
+    let mut venue2 = spawn_live_venue_with_heartbeat(
+        warn_config(&socket2, &api),
+        HyperliquidSigner::new(KEY, true).unwrap(),
+        RecoveryLimits::default(),
+        Duration::from_millis(60),
+    )
+    .unwrap();
+    thread::sleep(Duration::from_millis(140));
+    assert!(venue2.check_health().is_ok());
+    drop(venue2);
+    assert_eq!(
+        api.route_count("exchange:scheduleCancel"),
+        1,
+        "sticky refusal must not re-attempt the arm on later session builds"
+    );
+
+    // Neither another account nor another network inherits this refusal.
+    // Strict also retries even when Warn would skip the arm.
+    for (account, mainnet, policy) in [
+        (Some(format!("0x{:040x}", 2)), true, DmsRefusalPolicy::Warn),
+        (None, false, DmsRefusalPolicy::Warn),
+        (None, true, DmsRefusalPolicy::Strict),
+    ] {
+        let socket = MockSocket::start();
+        let api = MockApi::start();
+        let mut config = live_config(&socket, &api);
+        config.account = account;
+        config.mainnet = mainnet;
+        config.dms_refusal_policy = Some(policy);
+        let venue = spawn_live_venue_with(
+            config,
+            HyperliquidSigner::new(KEY, mainnet).unwrap(),
+            RecoveryLimits::default(),
+        )
+        .unwrap();
+        assert!(api.expect_action("scheduleCancel")["action"]["time"].is_number());
+        drop(venue);
+    }
+}
+
+#[test]
+fn warn_policy_rejects_malformed_or_unrelated_refusals() {
+    for reply in [
+        json!({"response": "Too many cumulative requests"}),
+        json!({"status": "err", "response": {"detail": "enough volume traded"}}),
+        json!({"status": "err", "response": "invalid signature"}),
+    ] {
+        let socket = MockSocket::start();
+        let api = MockApi::start();
+        api.reply("exchange:scheduleCancel", reply);
+        let mut config = warn_config(&socket, &api);
+        config.account = Some(format!("0x{:040x}", 3));
+        let err = spawn(config, Duration::from_secs(1))
+            .err()
+            .expect("startup must fail closed");
+        assert!(
+            err.message().contains("dead-man switch"),
+            "{}",
+            err.message()
+        );
+    }
+}
+
+#[test]
+fn skip_dead_man_arm_bypasses_strict_for_one_session() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let mut config = live_config(&socket, &api);
+    config.skip_dead_man_arm = true;
+    drop(spawn(config, Duration::from_secs(1)).unwrap());
+    assert_eq!(api.route_count("exchange:scheduleCancel"), 0);
+}
+
+#[test]
+fn off_policy_skips_startup_heartbeat_and_shutdown_schedule_cancel() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let mut config = live_config(&socket, &api);
+    config.dms_refusal_policy = Some(DmsRefusalPolicy::Off);
+    let mut venue = spawn_live_venue_with_heartbeat(
+        config,
+        HyperliquidSigner::new(KEY, true).unwrap(),
+        RecoveryLimits::default(),
+        Duration::from_millis(60),
+    )
+    .unwrap();
+    thread::sleep(Duration::from_millis(160));
+    assert!(venue.check_health().is_ok());
+    drop(venue);
+    assert_eq!(api.route_count("exchange:scheduleCancel"), 0);
+}
+
+#[test]
+fn dead_man_switch_resolves_environment_unless_pinned() {
+    // Isolate environment changes from other venue workers in this test process.
+    const CASE: &str = "MONTE_TEST_DMS_CASE";
+    let Ok(case) = std::env::var(CASE) else {
+        for (case, value) in [
+            ("unset", None),
+            ("unknown", Some("typo")),
+            ("strict", Some("strict")),
+            ("off", Some("off")),
+            ("warn", Some("warn")),
+            ("pinned", Some("warn")),
+        ] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .arg("--exact")
+                .arg(thread::current().name().unwrap())
+                .env(CASE, case)
+                .env_remove("MONTE_HL_DMS_REFUSAL_POLICY");
+            if let Some(value) = value {
+                child.env("MONTE_HL_DMS_REFUSAL_POLICY", value);
+            }
+            assert!(child.status().unwrap().success(), "policy case {case}");
+        }
+        return;
+    };
+
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    api.reply(
+        "exchange:scheduleCancel",
+        json!({"status": "err", "response": "Too many cumulative requests"}),
+    );
+    let mut config = live_config(&socket, &api);
+    config.dms_refusal_policy = (case == "pinned").then_some(DmsRefusalPolicy::Strict);
+    let result = spawn(config, Duration::from_secs(1));
+    let attempts = if case == "off" { 0 } else { 1 };
+    assert_eq!(api.route_count("exchange:scheduleCancel"), attempts);
+    assert_eq!(result.is_ok(), matches!(case.as_str(), "unset" | "warn" | "off"));
+}
+
+#[test]
+fn strict_policy_fails_startup_on_a_volume_gate_refusal() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    api.reply(
+        "exchange:scheduleCancel",
+        json!({
+            "status": "err",
+            "response": "Cannot set scheduled cancel time until enough volume traded. Required: $1000000."
+        }),
+    );
+    let config = live_config(&socket, &api);
+    let err = spawn_live_venue_with(
+        config,
+        HyperliquidSigner::new(KEY, true).unwrap(),
+        RecoveryLimits::default(),
+    )
+    .err()
+    .expect("strict policy must fail startup on a refused arm");
+    assert!(
+        err.message().contains("dead-man switch"),
+        "unexpected error: {}",
+        err.message()
     );
 }
 
@@ -4538,6 +4744,8 @@ fn hip4_live_config(socket: &MockSocket, api: &MockApi) -> HyperliquidLiveConfig
         private_key_hex: KEY.to_owned(),
         account: None,
         leverage: None,
+        skip_dead_man_arm: false,
+        dms_refusal_policy: Some(DmsRefusalPolicy::Strict),
     }
 }
 
