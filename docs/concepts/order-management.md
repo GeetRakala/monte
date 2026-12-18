@@ -256,9 +256,9 @@ order cancels the whole chain in simulation.
 ## What Actors See
 
 Each Actor gets its open orders as `RestingOrder`s: internal order ID, side,
-price, remaining quantity, status, and `parent_internal_order_id` for the new
-order of a modify. Actors see `PendingSubmitAndCancel` and `PendingFill` as
-`PendingCancel`.
+price, `remaining_quantity`, `filled_quantity`, status, and
+`parent_internal_order_id` for the new order of a modify. Actors see
+`PendingSubmitAndCancel` and `PendingFill` as `PendingCancel`.
 
 While a modify is in flight, an Actor sees both orders: the parent in
 `PendingCancel` and the new order in `PendingSubmit`. A Quoter treats the new

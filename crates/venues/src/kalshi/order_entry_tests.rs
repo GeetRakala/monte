@@ -1261,7 +1261,7 @@ fn delayed_parent_fill_reduces_the_quantity_seen_by_the_actor() {
     assert!(manager.apply_order_event(fill).unwrap().is_none());
     let resting = manager.resting_orders_for(&actor, &instrument);
     assert_eq!(resting.len(), 1);
-    assert_eq!(resting[0].quantity, 4.0);
+    assert_eq!(resting[0].remaining_quantity, 4.0);
     assert_eq!(manager.live_order(&parent_id).unwrap().fee_quote, 0.02);
     assert_eq!(manager.live_order(&child_id).unwrap().filled_quantity, 0.0);
 }
