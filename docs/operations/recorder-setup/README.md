@@ -93,6 +93,8 @@ Binance, Bitget, Gate, Hyperliquid, and KuCoin recover a lost connection
   error, on a handshake refused with a 4xx other than `408` or `429`, or when
   the first connection fails, the recorder exits as before. A shutdown signal
   or `RUN_SECONDS` stops it at once, mid-connect or mid-backoff included.
+  Even the final loss clears the books when reconnects are enabled.
+  `WS_RECONNECT_LIMIT=0` preserves the original exit without a book marker.
 
 ### Compression level
 

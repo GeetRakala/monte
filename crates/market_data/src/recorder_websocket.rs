@@ -541,8 +541,12 @@ where
         let Err(error) = record(app, connection, &mut state, session).await else {
             return Ok(());
         };
+        // Even the last allowed connection may have seeded fresh books.
+        // A zero limit preserves the legacy exit without a marker.
+        if reconnects.limit > 0 && is_lost(&error) {
+            forget_books(app)?;
+        }
         let mut delay = reconnects.next_delay(error, health.healthy)?;
-        forget_books(app)?;
         connection = loop {
             let attempt = async {
                 tokio::time::sleep(delay).await;

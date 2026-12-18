@@ -27,7 +27,7 @@ use dotenvy::dotenv;
 use futures_util::{Sink, SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json, value::RawValue};
-use std::{collections::HashMap, path::PathBuf};
+use std::{collections::{HashMap, VecDeque}, path::PathBuf};
 use tokio::time::{Duration, Instant, sleep_until};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
@@ -78,6 +78,7 @@ impl App {
                         instrument: market.instrument(),
                         l2_book: None,
                         l2_timestamp_ns: None,
+                        recent_trades: Default::default(),
                         book: HyperliquidBookState::default(),
                         live: LiveBatcher::new(
                             publisher.clone(),
@@ -281,6 +282,7 @@ impl App {
                 instrument: market.instrument(),
                 l2_book: None,
                 l2_timestamp_ns: None,
+                recent_trades: Default::default(),
                 book: HyperliquidBookState::default(),
                 live: LiveBatcher::new(
                     self.publisher.clone(),
@@ -519,6 +521,23 @@ impl App {
             if timestamp_ns < self.min_event_timestamp_ns {
                 continue;
             }
+            // Hyperliquid sends the latest 30 trades on subscription. Keep
+            // a bounded history per coin, including distinct fills in one ms.
+            const RECENT_TRADES: usize = 64;
+            let trade_id = json_scalar_to_string(&trade.trade_id);
+            if market
+                .recent_trades
+                .iter()
+                .any(|(time, id)| *time == trade.time && *id == trade_id)
+            {
+                continue;
+            }
+            if market.recent_trades.len() == RECENT_TRADES {
+                market.recent_trades.pop_front();
+            }
+            market
+                .recent_trades
+                .push_back((trade.time, trade_id.clone()));
             let event = HyperliquidEvent {
                 timestamp_ns,
                 received_timestamp_ns,
@@ -527,7 +546,7 @@ impl App {
                     price: parse_decimal_f64(VENUE, &trade.price, "trade px")?,
                     size: parse_decimal_f64(VENUE, &trade.size, "trade sz")?,
                     hash: trade.hash,
-                    trade_id: json_scalar_to_string(&trade.trade_id),
+                    trade_id,
                     users: trade.users,
                 },
             };
@@ -552,6 +571,9 @@ struct MarketRuntime {
     l2_book: Option<L2StreamBook>,
     /// A startup diff can repeat the state already represented by its snapshot.
     l2_timestamp_ns: Option<i64>,
+    /// Retained across connections so a trades subscription's recent prints
+    /// cannot be published or archived twice.
+    recent_trades: VecDeque<(i64, String)>,
     /// The book as replay builds it, so the live stream publishes every
     /// change a replayed book shows, `bbo` corrections included.
     book: HyperliquidBookState,

@@ -97,6 +97,58 @@ fn ant_book(time_ms: i64, bids: &[&str], asks: &[&str]) -> JsonValue {
     json!({"channel": "l2", "data": {"s": book}})
 }
 
+/// A resubscription can repeat old trades and fill a gap in the same batch.
+/// Distinct trades in one block share the same timestamp.
+#[test]
+fn reconnect_records_overlapping_trades_once_live_and_in_replay() {
+    const INSTRUMENT: &str = "HYPERLIQUID.XYZ.ANTUSDCP";
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    let trade = |id: i64| json!({
+        "coin": "xyz:ANT", "side": "B", "px": id.to_string(), "sz": "0.5",
+        "time": now, "hash": "0xabc", "tid": id, "users": ["0x1", "0x2"]
+    });
+    let batch = |a, b| json!({"channel": "trades", "data": [trade(a), trade(b)]});
+    let socket = runtime.block_on(reconnecting_socket(
+        3,
+        Pace::Now,
+        vec![
+            (frames([batch(101, 102)]), Hangup::Expired),
+            (frames([batch(102, 103)]), Hangup::Drop),
+        ],
+    ));
+    let (nats_url, payloads) = capturing_nats();
+    with_recorder_env(
+        &runtime,
+        "hyperliquid_overlap",
+        &["xyz:ANT"],
+        &[
+            ("HYPERLIQUID_WS_URL", Some(socket.url.as_str())),
+            ("MARKET_DATA_NATS_URL", Some(nats_url.as_str())),
+            // Other recorder tests may hold the environment lock for several seconds.
+            ("INITIAL_LOOKBACK_SECONDS", Some("3600")),
+            (RECONNECT_LIMIT_ENV, Some("1")),
+        ],
+        |root| {
+            let error = run_until_done(&runtime, run_from_env).expect_err("gave up");
+            assert_eq!(error.to_string(), "gave up after 1 reconnects in a row");
+            let prices = |packets: &[monte_engine::MarketDataPacket]| {
+                packets.iter().flat_map(|packet| packet.updates())
+                    .filter_map(|update| update.as_trade_update())
+                    .map(|trade| trade.price)
+                    .collect::<Vec<_>>()
+            };
+            let replayed = replay_recent(&root.join("market_data"), INSTRUMENT).unwrap();
+            let live: Vec<_> = captured_envelopes(&payloads, INSTRUMENT, 4)
+                .into_iter()
+                .filter_map(|envelope| envelope.packet)
+                .collect();
+            assert_eq!(prices(&replayed), [101.0, 102.0, 103.0]);
+            assert_eq!(prices(&live), prices(&replayed));
+        },
+    );
+}
+
 /// An expired connection is recovered into the one open segment, its book unseeded. Its `bbo`
 /// (venue time +2000 ms) is newer than the next one's first book (+1999 ms), a snapshot or a
 /// `bbo`; either way, live and in replay, the new book holds none of the old: neither the old
@@ -129,7 +181,7 @@ fn lost_connections_reconnect_in_process() {
         ant_book(now_ms + 1_000, &["100.0", "99.0"], &["101.0"]),
         bbo(2_000, "100.5", "100.8"),
     ]);
-    // The whole books both show, ending with the new one's: its loss gives up.
+    // Both losses clear the book, including the one that exhausts the budget.
     let old_books = [(vec![100.0, 99.0], vec![101.0]), (vec![], vec![])];
     for bbo_first in [false, true] {
         let (mut next, mut books) = (Vec::new(), old_books.to_vec());
@@ -142,8 +194,10 @@ fn lost_connections_reconnect_in_process() {
         next.push(ant_book(now_ms + 1_999, &["99.0"], &["102.0"]));
         books.push((vec![99.0], vec![102.0]));
         rows.push("L2Book [99.0]");
-        // One live envelope per message, and one for the loss between.
-        let (envelopes, next) = (old.len() + 1 + next.len(), frames(next));
+        books.push((vec![], vec![]));
+        rows.push("L2Book []");
+        // One live envelope per message and per loss.
+        let (envelopes, next) = (old.len() + 2 + next.len(), frames(next));
         let scripts = vec![(old.clone(), Hangup::Expired), (next, Hangup::Drop)];
         let socket = runtime.block_on(reconnecting_socket(3, Pace::Now, scripts));
         let (nats_url, payloads) = capturing_nats();
@@ -352,6 +406,7 @@ fn live_updates_are_what_replay_builds_from_the_recording() {
             instrument: market.instrument(),
             l2_book: None,
             l2_timestamp_ns: None,
+            recent_trades: Default::default(),
             book: HyperliquidBookState::default(),
             live: LiveBatcher::new(
                 BestEffortNatsPublisher::disabled(),
