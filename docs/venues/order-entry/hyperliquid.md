@@ -16,7 +16,7 @@ Live trading on Hyperliquid main-dex perpetuals (cross margin) and HIP-4 outcome
 | **Startup** | Cancels own coin; resting orders on another coin stop startup |
 | **Shutdown** | Per-order `cancelByCloid` in one batch (`shutdown_grace_secs`: `10` s) |
 | **Dead-man switch** | `scheduleCancel` (30 s horizon, refreshed every 15 s) |
-| **Reconnect & recovery** | Reconnects, cancels open orders by cloid, checks `openOrders`, settles via WebSocket updates, `orderStatus`, `historicalOrders` and fill history, verifies position (`clearinghouseState` or `spotClearinghouseState`), re-arms `scheduleCancel` |
+| **Reconnect & recovery** | Reconnects, cancels open orders by cloid, checks `openOrders`, settles via WebSocket updates, `orderStatus`, `historicalOrders` and fill history, verifies position (`clearinghouseState` or `spotClearinghouseState`), re-arms `scheduleCancel` if enabled |
 | **Market data** | [Hyperliquid Market Data](../market-data/hyperliquid.md) |
 
 ::: warning Watch out
@@ -24,7 +24,7 @@ Live trading on Hyperliquid main-dex perpetuals (cross margin) and HIP-4 outcome
 - **Mind the address request budget:** Hyperliquid allows 10,000 actions + 1 per USDC traded, then 1 every 10 s; every order and cancel counts, batched or not. A `modify` Quoter spends 1 action per reprice vs. 2 for `cancel_and_submit`. Startup logs budget used.
 - **No local pacing & strict price/notional checks:** perp orders under 10 USDC or off the 5-significant-figure tick grid (and HIP-4 outcome orders under 1 USDC, outside `(0, 1)`, or with fractional shares) fail fast as local checks (3 in a row stop the strategy). Rate-limit rejections trigger strategy backoff via `rate_limited`.
 - **HIP-4 auto-settlement at expiry:** HyperCore automatically settles expired outcome shares into USDC (removing `+<encoding>` from `spotClearinghouseState`). Flatten and shut down strategy processes before expiry so settlement does not surface as an unexplained position change during recovery.
-- **Dead-man switch requires 1,000,000 USDC cumulative volume:** below that threshold Hyperliquid refuses `scheduleCancel`; startup logs a warning and continues without it.
+- **Dead-man switch** defaults to `warn`. Startup can continue without venue-side cancellation protection after a volume or request budget refusal. Set `MONTE_HL_DMS_REFUSAL_POLICY=strict` to require the switch or `off` to skip it entirely.
 :::
 
 Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.md) · Comparison: [Order Entry](README.md#comparison).
@@ -68,7 +68,15 @@ Every startup reconciles the account before allowing new orders.
 4. Opens the WebSocket and subscribes to `orderUpdates` and `userFills`.
 5. Repeats the open-order check and cancellation to catch orders that became visible during setup.
 6. Reads the current position as the new session's starting position (`clearinghouseState` for perps, `spotClearinghouseState` under `+<encoding>` for outcomes). A failed position read stops startup.
-7. Arms `scheduleCancel` dead-man switch (30 s horizon; warns and continues disabled if below 1,000,000 USDC cumulative volume).
+7. Applies the dead-man switch policy from `MONTE_HL_DMS_REFUSAL_POLICY`.
+
+| Policy | Startup behavior |
+| --- | --- |
+| `warn` (default) | Attempts to arm. If Hyperliquid refuses because cumulative volume is below 1,000,000 USDC or the cumulative request budget is exhausted, logs a warning and continues without the switch. Other arm errors stop startup. |
+| `strict` | Requires a successful arm, even after a previous refusal. Unrecognized values also select this policy. |
+| `off` | Sends no `scheduleCancel` requests. Saves the startup request and 5,760 refresh attempts per full day, but leaves orders without this protection if the process crashes or disconnects. |
+
+After a tolerated refusal, later `warn` sessions skip arming for that account and network until the process restarts. Disabled sessions skip refresh, recovery re-arm and shutdown disarm. Once armed, a refresh failure triggers recovery and a failed re-arm stops the session under both `warn` and `strict`.
 
 Shutdown:
 
@@ -86,7 +94,7 @@ Shutdown:
 | **Rate limits** (budget / L1 congestion) | Backoff | Text-matched (`is_rate_limited`) → `rate_limited` backoff; other refusals map to `venue_error` |
 | **Missing post reply** | Recoverable | After 15 seconds, reconnect and settle outstanding orders even if other WebSocket traffic continues. |
 | **Ambiguous modify history** | Fatal | If multiple unanswered requests match the same venue order after reconnect, cancel and stop to avoid misattributing fills. |
-| **Lost or silent WS** | Recoverable | Routine (Hyperliquid drops sockets without notice): rejects submits meanwhile, reconnects, cancels open orders by cloid, checks `openOrders`, settles via WebSocket updates, `orderStatus`, `historicalOrders` and fill history, verifies position, and re-arms `scheduleCancel` |
+| **Lost or silent WS** | Recoverable | Routine (Hyperliquid drops sockets without notice): rejects submits meanwhile, reconnects, cancels open orders by cloid, checks `openOrders`, settles via WebSocket updates, `orderStatus`, `historicalOrders` and fill history, verifies position, and re-arms `scheduleCancel` if enabled |
 | **Failed `scheduleCancel` refresh** | Recoverable | Treated as health failure: triggers reconnect recovery; fatal if `scheduleCancel` cannot be re-armed |
 | **Unexpected open order on this coin** | Recoverable | Block new orders, cancel by venue order ID, and reconcile. An unresolved order or unexpected fill stops the worker. |
 | **Unknown fill or unexplained state** | Fatal | Socket cancels + REST open-orders sweep and stop |

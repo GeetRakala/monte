@@ -1199,6 +1199,9 @@ impl MarketDataEngine {
             .with_level_updates_to_seed(level_updates_to_seed)
             .with_seed_on_scalar(seed_on_scalar);
         let seeded = feed.is_valid();
+        if seeded {
+            feed = feed.with_last_book_timestamp(Some(timestamp));
+        }
         self.signal_graph.apply_feed_subscriptions(&mut feed);
         #[cfg(feature = "profiling")]
         if let Some(mutate_start) = mutate_start {
@@ -2026,6 +2029,67 @@ mod aggregate_books_for_tests {
             engine
                 .aggregate_books()
                 .get(&InstrumentId::from("KURU1.MONUSDC"))
+        );
+    }
+
+    #[test]
+    fn book_event_timestamp_tracks_each_feed_independently_of_other_feeds_and_trades() {
+        use monte_core::Side;
+        let mut engine = engine(&["KURU2.WETHUSDC", "BINANCE.ETHUSDT"]);
+        engine.on_book_snapshot(BookSnapshot {
+            timestamp: 100,
+            instrument: InstrumentId::from("KURU2.WETHUSDC"),
+            bids: vec![FeedBookLevel::aggregate(3000.0, 1.0)],
+            asks: vec![FeedBookLevel::aggregate(3001.0, 1.0)],
+            curves: None,
+        });
+        engine.on_book_snapshot(BookSnapshot {
+            timestamp: 100,
+            instrument: InstrumentId::from("BINANCE.ETHUSDT"),
+            bids: vec![FeedBookLevel::aggregate(3000.0, 5.0)],
+            asks: vec![FeedBookLevel::aggregate(3000.5, 5.0)],
+            curves: None,
+        });
+
+        // A later update on the reference feed and a trade on the venue feed
+        // must not advance the stalled venue book's timestamp.
+        engine.on_book_update(
+            "BINANCE.ETHUSDT",
+            BookUpdate::new(500, Side::Buy, 3000.2, 0.0, 4.0),
+        );
+        engine.on_trade_update(
+            "KURU2.WETHUSDC",
+            TradeUpdate::new(600, Side::Buy, 3001.0, 0.2),
+        );
+
+        let books = engine.aggregate_books();
+        assert_eq!(
+            books
+                .get(&InstrumentId::from("BINANCE.ETHUSDT"))
+                .and_then(|book| book.timestamp),
+            Some(500)
+        );
+        assert_eq!(
+            books
+                .get(&InstrumentId::from("KURU2.WETHUSDC"))
+                .and_then(|book| book.timestamp),
+            Some(100)
+        );
+
+        // An empty unseed snapshot clears the book timestamp.
+        engine.on_book_snapshot(BookSnapshot {
+            timestamp: 700,
+            instrument: InstrumentId::from("KURU2.WETHUSDC"),
+            bids: Vec::new(),
+            asks: Vec::new(),
+            curves: None,
+        });
+        assert_eq!(
+            engine
+                .feeds
+                .get(&InstrumentId::from("KURU2.WETHUSDC"))
+                .and_then(Feed::last_book_timestamp),
+            None
         );
     }
 }

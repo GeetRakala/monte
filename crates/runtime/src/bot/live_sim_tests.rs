@@ -156,7 +156,13 @@ fn submit_and_cancel_latencies_are_enforced() {
     let clock = SimulatedClock::install(BASE_NS);
     let mut runtime = build_sim_runtime(
         lighter_runtime_config_json(),
-        Some(r#"{ "default_submit_latency_to_md_ms": 50, "default_cancel_latency_to_md_ms": 40 }"#),
+        Some(
+            r#"{
+                "default_submit_latency_to_md_ms": 50,
+                "default_cancel_latency_to_md_ms": 0,
+                "simulators": [{"instrument": "LIGHTER.ETHUSDCP", "cancel_latency_to_md_ms": 40}]
+            }"#,
+        ),
     );
     let comms = strategy_control::StrategyComms::offline("Strategy:lat_test");
     let mut stats = ShadowLiveStats::default();
@@ -515,6 +521,16 @@ fn isolate_live_sim_config_separates_identity_subjects_and_output_dir() {
 
 #[test]
 fn sim_config_validation_and_cli_parsing() {
+    let missing_config = CliArgs::parse([
+        "--config".to_owned(),
+        "runtime.json".to_owned(),
+        "--strategy".to_owned(),
+        "strategy.json".to_owned(),
+        "--live-sim".to_owned(),
+    ])
+    .unwrap_err();
+    assert!(missing_config.to_string().contains("--sim-config"));
+
     // Valid --live-sim with --sim-config
     let parsed = CliArgs::parse([
         "--config".to_owned(),
@@ -554,6 +570,11 @@ fn sim_config_validation_and_cli_parsing() {
         lighter_runtime_config_json(),
         Some(
             r#"{
+                "simulators": [{
+                    "instrument": "LIGHTER.ETHUSDCP",
+                    "submit_latency_to_md_ms": 0,
+                    "cancel_latency_to_md_ms": 0
+                }],
                 "starting_positions": { "LIGHTER.ETHUSDCP": 1.25 },
                 "fees_bps": { "LIGHTER.ETHUSDCP": { "maker": 0.0, "taker": 2.0 } }
             }"#,
@@ -585,6 +606,21 @@ fn sim_config_validation_and_cli_parsing() {
     // duplicate simulator, and unknown instrument are rejected.
     let config = RuntimeConfig::from_json(lighter_runtime_config_json()).unwrap();
     for (label, body, expected_fragment) in [
+        (
+            "missing_both",
+            "{}",
+            "missing submit_latency_to_md_ms and cancel_latency_to_md_ms",
+        ),
+        (
+            "missing_submit",
+            r#"{"default_cancel_latency_to_md_ms":0}"#,
+            "missing submit_latency_to_md_ms",
+        ),
+        (
+            "missing_cancel",
+            r#"{"default_submit_latency_to_md_ms":0}"#,
+            "missing cancel_latency_to_md_ms",
+        ),
         (
             "unknown_field",
             r#"{ "simulators": [{ "instrument": "LIGHTER.ETHUSDCP", "unknown_latency_ms": 5 }] }"#,
@@ -775,7 +811,10 @@ fn overdue_timer_preempts_busy_feed_without_triggering_feed_silence() {
     use crate::bot::live::{OVERDUE_TIMER_PREEMPT_NS, overdue_timer_preempts_feed};
 
     let clock = SimulatedClock::install(BASE_NS);
-    let mut runtime = build_sim_runtime(lighter_runtime_config_json(), None);
+    let mut runtime = build_sim_runtime(
+        lighter_runtime_config_json(),
+        Some(r#"{ "default_submit_latency_to_md_ms": 50, "default_cancel_latency_to_md_ms": 50 }"#),
+    );
     assert!(runtime.runner.venue.prioritizes_overdue_timers());
 
     assert!(!overdue_timer_preempts_feed(

@@ -432,11 +432,12 @@ els.strategyPanel.addEventListener("click", event => {
   markStrategyPanelInteraction();
   const draft = draftForStrategy(strategyId);
   if (action === "set-drawdown") {
-    sendStrategyControl(strategyId, {
-      command: "set_drawdown_params",
-      drawdown_reduce: Number(draft.drawdown_reduce),
-      drawdown_shutdown: Number(draft.drawdown_shutdown),
-    });
+    const params = drawdownParamsFromDraft(draft);
+    if (!params) {
+      window.alert("Enter a number in both drawdown fields; 0 turns a limit off.");
+      return;
+    }
+    sendStrategyControl(strategyId, { command: "set_drawdown_params", ...params });
   } else if (action === "reset-hwm") {
     sendStrategyControl(strategyId, { command: "reset_high_water_mark" });
   }
@@ -1586,6 +1587,13 @@ function settableMode(mode) {
   return "Normal";
 }
 
+/// null when a field is blank or not a number, since Number("") is 0 and 0 turns a limit off.
+function drawdownParamsFromDraft(draft) {
+  const values = [draft.drawdown_reduce, draft.drawdown_shutdown].map(value => String(value ?? "").trim());
+  if (values.some(value => value === "" || !Number.isFinite(Number(value)))) return null;
+  return { drawdown_reduce: Number(values[0]), drawdown_shutdown: Number(values[1]) };
+}
+
 async function sendStrategyControl(strategyId, payload) {
   if (strategyControlBusy.has(strategyId)) return;
   strategyControlBusy.add(strategyId);
@@ -1789,6 +1797,7 @@ function drawVisibleMarketCharts() {
       compact,
       hover: marketChartHover.get(inst) || null,
       formatPrice,
+      formatQuantity,
       domMapper,
       showOrders: marketShowOrders,
     });
