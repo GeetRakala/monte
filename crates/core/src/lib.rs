@@ -354,6 +354,9 @@ pub struct BookEvent {
     pub instrument: InstrumentId,
     pub bids: Arc<Vec<BookLevel>>,
     pub asks: Arc<Vec<BookLevel>>,
+    /// Timestamp (nanoseconds since the Unix epoch) of the most recent book
+    /// update applied to this book, or `None` when none has been recorded.
+    pub timestamp: Option<Timestamp>,
 }
 
 impl BookEvent {
@@ -375,7 +378,13 @@ impl BookEvent {
             instrument: instrument.into(),
             bids,
             asks,
+            timestamp: None,
         }
+    }
+
+    pub fn with_timestamp(mut self, timestamp: Option<Timestamp>) -> Self {
+        self.timestamp = timestamp;
+        self
     }
 
     pub fn best_bid(&self) -> Option<BookLevel> {
