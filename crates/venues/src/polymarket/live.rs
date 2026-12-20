@@ -780,19 +780,12 @@ impl PolymarketWorker {
             Err(err) => {
                 let done = err.status.map(|_| send_done);
                 self.untimed.sent(output, ids.iter(), send_start, done);
-                self.tracker.clear_cancel_all_requested();
                 let reason = match err.status {
                     Some(status) => classify_cancel_reject(Some(status), &err.message),
                     None => RejectReason::NotSent(err.message),
                 };
-                for id in ids {
-                    output.emit(VenueEvent::local(OrderEvent::CancelRejected {
-                        timestamp: send_done,
-                        internal_order_id: id,
-                        reason: reason.clone(),
-                        transaction_hash: None,
-                    }));
-                }
+                let events = self.tracker.on_cancel_all_error(&ids, reason, send_done);
+                output.emit_all(events);
             }
         }
         Ok(())
