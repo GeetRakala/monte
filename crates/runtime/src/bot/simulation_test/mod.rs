@@ -10,10 +10,12 @@
 //! sockets, or environment variables. The clock is the thread's, so a
 //! sweep runs its seeds on several threads at once.
 //!
-//! The venue is the source of truth, and every run is checked against it:
+//! The venue and market are the sources of truth, and every run is checked
+//! against them:
 //! - the strategy's position is the account's, less fills still on their
 //!   way to it;
-//! - after the last process shuts down, nothing rests at the venue.
+//! - after the last process shuts down, nothing rests at the venue;
+//! - after every packet, every valid feed matches the market book at the feed's retained depth.
 //!
 //! It runs only when asked, so `cargo test` and CI skip it. Set exactly one
 //! of `SEED`, `SEEDS` or `PLAN`.
@@ -47,6 +49,7 @@
 
 use super::*;
 
+mod book_truth;
 mod feed;
 mod market;
 mod plan;
@@ -160,7 +163,15 @@ fn sweep_threads() -> usize {
 fn load_plan(path: &Path) -> Plan {
     let text =
         fs::read_to_string(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-    serde_json::from_str(&text).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+    let plan: Plan =
+        serde_json::from_str(&text).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    // The oracle keys each instrument's book and trade by source timestamp.
+    assert!(
+        plan.market.update_interval_ms.0 > 0,
+        "{}: update_interval_ms must start at 1 ms or more",
+        path.display()
+    );
+    plan
 }
 
 fn parse_seed(text: &str) -> u64 {
@@ -216,8 +227,19 @@ fn check(plan: &Plan, determinism: bool) -> Result<(), String> {
     if run.resting > 0 {
         problems.push(format!("{} orders rest after shutdown", run.resting));
     }
+    let mut check_books = |label: &str, violations: &[String]| {
+        if !violations.is_empty() {
+            let preview = violations[..violations.len().min(5)].join(", ");
+            problems.push(format!(
+                "{label}: {} book-truth violation(s): {preview}",
+                violations.len()
+            ));
+        }
+    };
+    check_books("first run", &run.book_truth_violations);
     if determinism {
         let again = world::run(plan, &config);
+        check_books("replay", &again.book_truth_violations);
         if let Some(line) = (0..run.record.len().max(again.record.len()))
             .find(|line| run.record.get(*line) != again.record.get(*line))
         {
