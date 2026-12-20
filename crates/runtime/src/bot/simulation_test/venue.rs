@@ -23,7 +23,7 @@
 
 use super::book_truth::BookTruthOracle;
 use super::market::{MarketEvent, MarketEventKind};
-use super::plan::{Plan, TRADED, VenuePlan};
+use super::plan::{Plan, VenuePlan};
 use super::rng::Rng;
 use super::safety::SafetyMonitor;
 use super::*;
@@ -53,7 +53,7 @@ struct Resting {
 }
 
 pub(super) struct Venue {
-    traded: &'static str,
+    traded: String,
     plan: VenuePlan,
     safety: Rc<RefCell<SafetyMonitor>>,
     latency_rng: Rng,
@@ -91,7 +91,7 @@ impl Venue {
     ) -> Self {
         let rng = |name: &str| Rng::new(plan.seed, &format!("venue:{name}"));
         Self {
-            traded: TRADED,
+            traded: plan.market.traded_instrument.clone(),
             plan: plan.venue.clone(),
             safety,
             latency_rng: rng("latency"),
@@ -253,12 +253,19 @@ impl Venue {
                 side,
                 price,
                 quantity,
+                best_after,
             } => {
                 // An aggressive sell reaches resting buys at or above its
                 // price, an aggressive buy resting sells at or below.
                 let resting_side = match side {
-                    Side::Buy => Side::Sell,
-                    Side::Sell => Side::Buy,
+                    Side::Buy => {
+                        self.best_ask = *best_after;
+                        Side::Sell
+                    }
+                    Side::Sell => {
+                        self.best_bid = *best_after;
+                        Side::Buy
+                    }
                 };
                 self.fill_reached(event.at_ns, resting_side, *price, *quantity);
             }

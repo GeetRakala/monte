@@ -3,7 +3,7 @@
 //!
 //! A process is the real live loop (`drive_live`) with its runtime and
 //! strategy; its post-trade records and telemetry go nowhere. It trades
-//! until the market data runs out or the connection fails, then shuts down
+//! until the plan ends or the connection fails, then shuts down
 //! gracefully; or it is killed. A killed process does nothing more, and
 //! the requests it sent still land. After `restart.delay_ms` the next
 //! process starts up as production does: it refuses to start while
@@ -13,7 +13,7 @@
 
 use super::book_truth::BookTruthOracle;
 use super::feed::{Crashed, SimFeed};
-use super::plan::{Plan, REFERENCE, TICK_SIZE, TRADED};
+use super::plan::{Plan, TICK_SIZE};
 use super::safety::SafetyMonitor;
 use super::venue::{Key, SimVenue, Venue};
 use super::*;
@@ -53,10 +53,12 @@ const MAX_PROCESSES: usize = 64;
 pub(super) fn run(plan: &Plan, config: &RuntimeConfig) -> Run {
     let clock = Rc::new(SimulatedClock::install(plan.run.start_ns));
     let ms = |at_ms: u64| plan.run.start_ns + at_ms * 1_000_000;
-    let traded = InstrumentId::from(TRADED);
-    let required_feeds = vec![traded.clone(), InstrumentId::from(REFERENCE)];
+    let traded = InstrumentId::from(plan.market.traded_instrument.as_str());
+    let required_feeds = vec![
+        traded.clone(),
+        InstrumentId::from(plan.market.reference_instrument.as_str()),
+    ];
     let market = Rc::new(market::generate(plan));
-    let book_truth = Rc::new(RefCell::new(BookTruthOracle::new(&market)));
     let safety = Rc::new(RefCell::new(SafetyMonitor::new(
         plan,
         traded.clone(),
@@ -69,6 +71,10 @@ pub(super) fn run(plan: &Plan, config: &RuntimeConfig) -> Run {
         Rc::clone(&safety),
     )));
     let mut feed = SimFeed::new(plan, &market, Rc::clone(&clock), Rc::clone(&safety));
+    let book_truth = Rc::new(RefCell::new(BookTruthOracle::new(
+        &market,
+        feed.book_faults.clone(),
+    )));
     let mut crashes = plan.crashes_at_ms.iter().map(|at_ms| ms(*at_ms)).peekable();
     let restart_delay_ns = plan.restart.delay_ms * 1_000_000;
     let mut record = Vec::new();
@@ -81,9 +87,11 @@ pub(super) fn run(plan: &Plan, config: &RuntimeConfig) -> Run {
         }
     };
     record.push(format!(
-        "{} run starts: {} over {}ms; {crashes_at}; restarts after {}ms, operator resume {}; \
-         NATS disconnect {}",
+        "{} run starts: traded {} reference {}; {} over {}ms; {crashes_at}; restarts after {}ms, \
+         operator resume {}; NATS disconnect {}",
         plan.run.start_ns,
+        plan.market.traded_instrument,
+        plan.market.reference_instrument,
         count(market.len(), "market event"),
         plan.run.duration_ms,
         plan.restart.delay_ms,
@@ -142,13 +150,6 @@ pub(super) fn run(plan: &Plan, config: &RuntimeConfig) -> Run {
             "{ready_ns} process {process} starts at position {position}"
         ));
         let remaining = feed.begin_process(process);
-        if remaining == 0 && plan.feed.disconnect_at_ms.is_none() {
-            record.push(format!(
-                "{ready_ns} process {process} ended: no market data left"
-            ));
-            break position;
-        }
-
         let mut comms = strategy_control::StrategyComms::offline("Strategy:simulation");
         comms.context.session_id = format!("simulation-{process}");
         // An operator resumes a restarted process.
@@ -213,15 +214,7 @@ pub(super) fn run(plan: &Plan, config: &RuntimeConfig) -> Run {
         .expect("the live runtime builds");
         book_truth.borrow_mut().begin_process(process);
         runtime.apply_initial_mode(Some(initial_mode));
-        let settings = ShadowLiveSettings {
-            // Without a disconnect, a process ends after the last message.
-            max_messages: plan
-                .feed
-                .disconnect_at_ms
-                .is_none()
-                .then_some(remaining as u64),
-            ..ShadowLiveSettings::default()
-        };
+        let settings = ShadowLiveSettings::default();
         record.push(format!(
             "{ready_ns} process {process} runs: mode {initial_mode:?}, crash {}, operator resume {}, {} left",
             feed.crash_ns
@@ -289,7 +282,7 @@ pub(super) fn run(plan: &Plan, config: &RuntimeConfig) -> Run {
         count(venue.fills, "fill")
     ));
     let book_truth_violations = book_truth.borrow().violations().to_vec();
-    let safety_violations = safety.borrow().violations().to_vec();
+    let safety_violations = safety.borrow_mut().finish(end_ns);
     Run {
         strategy_position,
         venue_position: venue.position - venue.unreported_quantity(process),

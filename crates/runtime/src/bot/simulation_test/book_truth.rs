@@ -5,11 +5,12 @@
 //! that packet's source timestamp (including trade impact on leading-trade
 //! venues), with strictly ordered, positive, finite, uncrossed levels.
 
+use super::feed::BookFaults;
 use super::market::{Book, MarketEvent, MarketEventKind};
 use monte_core::{InstrumentId, Side};
 use monte_engine::{MarketDataEngine, MarketDataPacket};
 use monte_feed::{DEFAULT_MAX_BOOK_DEPTH_BPS, FeedBookLevel, SourceExchange};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const PRICE_TOLERANCE: f64 = 1e-12;
 /// Matches `TRADE_IMPACT_QTY_EPSILON` in `monte_feed`.
@@ -22,37 +23,41 @@ pub(super) struct BookTruthOracle {
     truth: BTreeMap<InstrumentId, BTreeMap<(u64, bool), Book>>,
     /// Key into `truth[inst]` for the last packet applied in the current process.
     last_expected: BTreeMap<InstrumentId, (u64, bool)>,
+    /// Last expected book after depth trimming on capped venues.
+    retained: BTreeMap<InstrumentId, Book>,
     /// Queued packet verified once `StrategyRunner` finishes applying it.
-    pending: Option<(InstrumentId, u64, bool)>,
+    pending: Option<(InstrumentId, u64, bool, bool)>,
+    faults: BookFaults,
+    /// Stateful instruments whose book diverged due to a synthetic drop/garble,
+    /// an injected crossed fault on an incremental stream, or a mid-stream
+    /// restart without a snapshot; cleared on the next clean full snapshot.
+    tainted_until_snapshot: BTreeSet<InstrumentId>,
     process: usize,
     violations: Vec<String>,
 }
 
 impl BookTruthOracle {
-    pub(super) fn new(market: &[MarketEvent]) -> Self {
+    pub(super) fn new(market: &[MarketEvent], faults: BookFaults) -> Self {
         let mut truth: BTreeMap<InstrumentId, BTreeMap<(u64, bool), Book>> = BTreeMap::new();
         for event in market {
             let instrument = InstrumentId::from(AsRef::<str>::as_ref(&event.instrument));
             let exchange = SourceExchange::from_instrument(&instrument);
             let timeline = truth.entry(instrument.clone()).or_default();
             let (is_trade, book) = match &event.kind {
-                MarketEventKind::Book(book) => {
-                    let mut expected = book.clone();
-                    if exchange.caps_book_depth() {
-                        trim_snapshot(&mut expected);
-                    }
-                    (false, expected)
-                }
+                MarketEventKind::Book(book) => (false, book.clone()),
                 MarketEventKind::Trade {
                     side,
                     price,
                     quantity,
+                    ..
                 } => {
                     let mut book = timeline.values().next_back().cloned().unwrap_or(Book {
                         bids: Vec::new(),
                         asks: Vec::new(),
                     });
-                    if exchange.trades_lead_the_book() {
+                    if exchange.trades_lead_the_book()
+                        || super::market::reports_maker_fill(&exchange)
+                    {
                         apply_trade_impact(&mut book, *side, *price, *quantity);
                     }
                     (true, book)
@@ -62,6 +67,7 @@ impl BookTruthOracle {
         }
         Self {
             truth,
+            faults,
             ..Self::default()
         }
     }
@@ -69,6 +75,15 @@ impl BookTruthOracle {
     pub(super) fn begin_process(&mut self, process: usize) {
         self.process = process;
         self.last_expected.clear();
+        self.retained.clear();
+        self.tainted_until_snapshot.clear();
+        // Even the first process can miss the initial image. Subscribe-only
+        // feeds may seed from deltas without seeing all unchanged levels.
+        for inst in &self.faults.stateful {
+            if !SourceExchange::from_instrument(inst).feed_waits_for_a_snapshot() {
+                self.tainted_until_snapshot.insert(inst.clone());
+            }
+        }
         self.pending = None;
     }
 
@@ -83,11 +98,20 @@ impl BookTruthOracle {
             .updates()
             .iter()
             .any(|u| u.as_trade_update().is_some());
-        self.pending = Some((packet.instrument().clone(), packet.timestamp(), is_trade));
+        let is_snapshot = packet
+            .updates()
+            .iter()
+            .any(|u| u.as_book_snapshot().is_some());
+        self.pending = Some((
+            packet.instrument().clone(),
+            packet.timestamp(),
+            is_trade,
+            is_snapshot,
+        ));
     }
 
     pub(super) fn after_packet(&mut self, market_data: &MarketDataEngine) {
-        let (instrument, packet_ts, is_trade) = self
+        let (instrument, packet_ts, is_trade, is_snapshot) = self
             .pending
             .take()
             .expect("packet queued before application");
@@ -103,7 +127,58 @@ impl BookTruthOracle {
             ));
             return;
         };
-        self.last_expected.insert(instrument.clone(), matched);
+        let is_crossed_fault = self
+            .faults
+            .crossed
+            .contains(&(instrument.clone(), packet_ts));
+        let previous = self.last_expected.insert(instrument.clone(), matched);
+        if let Some(previous) = previous
+            && let Some(lost) = self.faults.lost_stateful.get(&instrument)
+            && lost
+                .iter()
+                .any(|&event| event > previous && event < matched)
+        {
+            self.tainted_until_snapshot.insert(instrument.clone());
+        }
+        if !is_trade {
+            if is_crossed_fault && self.faults.stateful.contains(&instrument) {
+                self.tainted_until_snapshot.insert(instrument.clone());
+            }
+            if is_snapshot && !is_crossed_fault {
+                self.tainted_until_snapshot.remove(&instrument);
+            }
+        }
+        if SourceExchange::from_instrument(&instrument).caps_book_depth() {
+            let timeline = &self.truth[&instrument];
+            let mut expected = timeline[&matched].clone();
+            if !is_snapshot && let Some(previous) = previous {
+                let full = &timeline[&previous];
+                let kept = &self.retained[&instrument];
+                // The recorder republishes a leading trade's affected touch
+                // even when the next book keeps the exact post-trade size.
+                let before_trade = previous.1.then(|| &timeline[&(previous.0, false)]);
+                keep_updates(
+                    &mut expected.bids,
+                    &full.bids,
+                    &kept.bids,
+                    true,
+                    is_trade,
+                    before_trade.and_then(|b| b.bids.first()),
+                );
+                keep_updates(
+                    &mut expected.asks,
+                    &full.asks,
+                    &kept.asks,
+                    false,
+                    is_trade,
+                    before_trade.and_then(|b| b.asks.first()),
+                );
+            }
+            if !is_trade {
+                trim_to_depth(&mut expected);
+            }
+            self.retained.insert(instrument.clone(), expected);
+        }
 
         for (inst, feed) in market_data.feeds.iter() {
             if !market_data.feed_is_valid(inst) {
@@ -119,6 +194,14 @@ impl BookTruthOracle {
                 ));
                 continue;
             }
+            for (side, actual, descending) in [("bids", bids, true), ("asks", asks, false)] {
+                if let Some(err) = check_side_structure(side, actual, descending) {
+                    self.violations.push(format!(
+                        "process {} {inst} valid at {instrument}@{packet_ts}: {err}",
+                        self.process
+                    ));
+                }
+            }
             let Some(&expected_key) = self.last_expected.get(inst) else {
                 self.violations.push(format!(
                     "process {} {inst} valid at {instrument}@{packet_ts} before any packet applied",
@@ -126,12 +209,23 @@ impl BookTruthOracle {
                 ));
                 continue;
             };
-            let expected = &self.truth[inst][&expected_key];
-            for (side, actual, want, descending) in [
-                ("bids", bids, expected.bids.as_slice(), true),
-                ("asks", asks, expected.asks.as_slice(), false),
+            if self.tainted_until_snapshot.contains(inst)
+                || self
+                    .faults
+                    .crossed
+                    .contains(&(inst.clone(), expected_key.0))
+            {
+                continue;
+            }
+            let expected = self
+                .retained
+                .get(inst)
+                .unwrap_or_else(|| &self.truth[inst][&expected_key]);
+            for (side, actual, want) in [
+                ("bids", bids, expected.bids.as_slice()),
+                ("asks", asks, expected.asks.as_slice()),
             ] {
-                if let Some(err) = check_side(side, actual, want, descending) {
+                if let Some(err) = check_side_values(side, actual, want) {
                     self.violations.push(format!(
                         "process {} {inst} (book@{}, trigger {instrument}@{packet_ts} trade={is_trade}): {err}",
                         self.process, expected_key.0
@@ -142,10 +236,37 @@ impl BookTruthOracle {
     }
 }
 
-/// Simulation feeds use the default depth policy. Derive the retained levels
-/// from the market snapshot before trades, so a trade cannot bring back a
-/// level that the feed already discarded.
-fn trim_snapshot(book: &mut Book) {
+/// A delta can restore a trimmed price only when its quantity changes or
+/// the price is newly listed. Derive those changes from the market, without
+/// using the encoder's output as the expected book.
+fn keep_updates(
+    next: &mut Vec<(f64, f64)>,
+    previous: &[(f64, f64)],
+    kept: &[(f64, f64)],
+    descending: bool,
+    is_trade: bool,
+    before_trade: Option<&(f64, f64)>,
+) {
+    if previous.len() == kept.len() {
+        return;
+    }
+    let refreshed = before_trade.filter(|level| Some(*level) != previous.first());
+    let price_key = |price: f64| if descending { -price } else { price };
+    let mut old = previous.iter().peekable();
+    let mut retained = kept.iter().peekable();
+    next.retain(|level| {
+        let price = price_key(level.0);
+        while old.next_if(|l| price_key(l.0) < price).is_some() {}
+        while retained.next_if(|l| price_key(l.0) < price).is_some() {}
+        // A trade can remove or reduce a retained level, never add one.
+        retained.peek().is_some_and(|l| l.0 == level.0)
+            || (!is_trade
+                && (old.peek() != Some(&level) || refreshed.is_some_and(|l| l.0 == level.0)))
+    });
+}
+
+/// Simulation feeds use the default depth policy.
+fn trim_to_depth(book: &mut Book) {
     // A capped feed keeps at least the nearest 20 levels on each side.
     const MIN_RETAINED_LEVELS: usize = 20;
     let (Some(&(bid, _)), Some(&(ask, _))) = (book.bids.first(), book.asks.first()) else {
@@ -188,10 +309,9 @@ fn apply_trade_impact(book: &mut Book, aggressor_side: Side, price: f64, size: f
     }
 }
 
-fn check_side(
+fn check_side_structure(
     side: &str,
     actual: &VecDeque<FeedBookLevel>,
-    expected: &[(f64, f64)],
     descending: bool,
 ) -> Option<String> {
     let mut prev = None::<f64>;
@@ -207,6 +327,14 @@ fn check_side(
         }
         prev = Some(p);
     }
+    None
+}
+
+fn check_side_values(
+    side: &str,
+    actual: &VecDeque<FeedBookLevel>,
+    expected: &[(f64, f64)],
+) -> Option<String> {
     if actual.len() != expected.len() {
         let pairs: Vec<_> = actual.iter().map(|l| (l.price, l.quantity())).collect();
         return Some(format!(
