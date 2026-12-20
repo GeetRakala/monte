@@ -9,6 +9,7 @@ use super::{
     handler::{MultiSimulationReplayHandler, SimulationReplayHandler, SimulationStrategyCase},
     lookahead::{
         LookaheadReplayHandler, SimulatorLookaheadCursor, run_replay_with_simulator_lookahead,
+        run_streaming_replay_with_venue_time,
     },
     output::SimulationPostTradeSink,
     spec::{SimulationSpec, SimulationStrategyCaseSpec},
@@ -145,6 +146,39 @@ fn run_single_simulation(
         let final_poll_start = profile_start(profile.enabled());
         handler.runner.venue.advance_to(spec.end_ns);
         handler.poll_venue_and_record("at end", spec.end_ns)?;
+        #[cfg(feature = "profiling")]
+        record_profile_counter(&mut profile.final_venue_poll, final_poll_start);
+        run_summary
+    } else if timelines.only_venue_time() {
+        #[cfg(feature = "profiling")]
+        let replay_load_start = profile_start(profile.enabled());
+        let mut cursor = timelines.streaming_venue_cursor(spec, init_ns)?;
+        let mut packet_stream =
+            replay.load_continuous_packet_stream(CONTINUOUS_REPLAY_WINDOW_NS)?;
+        #[cfg(feature = "profiling")]
+        record_profile_counter(&mut profile.replay_load_total, replay_load_start);
+        #[cfg(feature = "profiling")]
+        let event_loop_start = profile_start(profile.enabled());
+        let run_summary = run_streaming_replay_with_venue_time(
+            &mut event_loop,
+            &mut packet_stream,
+            &mut cursor,
+            &mut handler,
+        )?;
+        packet_stream.take_error()?;
+        #[cfg(feature = "profiling")]
+        {
+            profile.packets_loaded = packet_stream.packet_count() as u64;
+            profile.updates_loaded = packet_stream.update_count() as u64;
+            profile.packets_seen = run_summary.packets_seen as u64;
+            profile.packets_in_window = run_summary.packets_in_window as u64;
+            record_profile_counter(&mut profile.event_loop, event_loop_start);
+        }
+
+        #[cfg(feature = "profiling")]
+        let final_poll_start = profile_start(profile.enabled());
+        cursor.advance_venue_time_to(spec.end_ns, &mut handler);
+        handler.poll_simulator_until("at end", spec.end_ns)?;
         #[cfg(feature = "profiling")]
         record_profile_counter(&mut profile.final_venue_poll, final_poll_start);
         run_summary
@@ -322,6 +356,39 @@ fn run_multi_simulation(
                 )?;
             }
         }
+        #[cfg(feature = "profiling")]
+        record_profile_counter(&mut profile.final_venue_poll, final_poll_start);
+        run_summary
+    } else if timelines.only_venue_time() {
+        #[cfg(feature = "profiling")]
+        let replay_load_start = profile_start(profile.enabled());
+        let mut cursor = timelines.streaming_venue_cursor(spec, init_ns)?;
+        let mut packet_stream =
+            replay.load_continuous_packet_stream(CONTINUOUS_REPLAY_WINDOW_NS)?;
+        #[cfg(feature = "profiling")]
+        record_profile_counter(&mut profile.replay_load_total, replay_load_start);
+        #[cfg(feature = "profiling")]
+        let event_loop_start = profile_start(profile.enabled());
+        let run_summary = run_streaming_replay_with_venue_time(
+            &mut event_loop,
+            &mut packet_stream,
+            &mut cursor,
+            &mut handler,
+        )?;
+        packet_stream.take_error()?;
+        #[cfg(feature = "profiling")]
+        {
+            profile.packets_loaded = packet_stream.packet_count() as u64;
+            profile.updates_loaded = packet_stream.update_count() as u64;
+            profile.packets_seen = run_summary.packets_seen as u64;
+            profile.packets_in_window = run_summary.packets_in_window as u64;
+            record_profile_counter(&mut profile.event_loop, event_loop_start);
+        }
+
+        #[cfg(feature = "profiling")]
+        let final_poll_start = profile_start(profile.enabled());
+        cursor.advance_venue_time_to(spec.end_ns, &mut handler);
+        handler.poll_simulator_until("at end", spec.end_ns)?;
         #[cfg(feature = "profiling")]
         record_profile_counter(&mut profile.final_venue_poll, final_poll_start);
         run_summary
@@ -658,11 +725,20 @@ fn replay_from_spec(
     init_ns: Timestamp,
     end_ns: Timestamp,
 ) -> Result<HistoricalReplayRun> {
-    let feed_sources = combined_feed_sources(&spec.strategy_cases, &spec.instruments)?;
+    replay_for_instruments(spec, &spec.instruments, init_ns, end_ns)
+}
+
+fn replay_for_instruments(
+    spec: &SimulationSpec,
+    instruments: &[InstrumentId],
+    init_ns: Timestamp,
+    end_ns: Timestamp,
+) -> Result<HistoricalReplayRun> {
+    let feed_sources = combined_feed_sources(&spec.strategy_cases, instruments)?;
     Ok(HistoricalReplayRun::new(
         HistoricalMarketDataReader::new(Some(spec.market_data_root.clone()))?
             .with_feed_sources(feed_sources),
-        spec.instruments.clone(),
+        instruments.to_vec(),
         init_ns,
         end_ns,
     )?
@@ -699,6 +775,18 @@ impl SimulatorTimelines {
             .all(|timeline| *timeline == SimulatorTimeline::Receive { lookahead_ns: 0 })
     }
 
+    /// Whether every simulator matches on venue time with no receive-time
+    /// lookahead, so replay can load only the traded venue-time instruments
+    /// upfront and stream all feeds (including reference venues) in bounded
+    /// windows.
+    fn only_venue_time(&self) -> bool {
+        !self.venue_time_instruments.is_empty()
+            && self
+                .timelines
+                .iter()
+                .all(|timeline| *timeline == SimulatorTimeline::Venue)
+    }
+
     fn max_receive_lookahead_ns(&self) -> Timestamp {
         self.timelines
             .iter()
@@ -719,6 +807,35 @@ impl SimulatorTimelines {
             })
         };
         SimulatorLookaheadCursor::new(self.timelines.clone(), venue_time)
+    }
+
+    fn venue_feeds(&self, instruments: &[InstrumentId]) -> Vec<InstrumentId> {
+        // Replay breaks timestamp ties in configured feed order.
+        instruments
+            .iter()
+            .filter(|instrument| self.venue_time_instruments.contains(*instrument))
+            .cloned()
+            .collect()
+    }
+
+    fn streaming_venue_cursor(
+        &self,
+        spec: &SimulationSpec,
+        init_ns: Timestamp,
+    ) -> Result<SimulatorLookaheadCursor> {
+        let instruments = self.venue_feeds(&spec.instruments);
+        if instruments.is_empty() {
+            return Ok(self.cursor(&[]));
+        }
+        // A feed keeps file order within each window, so receive timestamps
+        // that step backwards across a boundary must see the same windows as
+        // public replay. Stamp the entire stream together for first-venue-time
+        // backfill and the per-instrument timestamp floor across windows.
+        let replay = replay_for_instruments(spec, &instruments, init_ns, spec.end_ns)?;
+        let mut stream = replay.load_continuous_packet_stream(CONTINUOUS_REPLAY_WINDOW_NS)?;
+        let packets: Vec<_> = stream.by_ref().collect();
+        stream.take_error()?;
+        Ok(self.cursor(&packets))
     }
 }
 
@@ -972,6 +1089,26 @@ mod tests {
             output: OutputSpec::default(),
             starting_positions: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn venue_preload_keeps_only_requested_feeds_in_replay_order() {
+        let bybit = InstrumentId::from("BYBIT.BTCUSDTP");
+        let binance = InstrumentId::from("BINANCE.BTCUSDTP");
+        let reference = InstrumentId::from("COINBASE.BTCUSD");
+        let timelines = SimulatorTimelines {
+            timelines: vec![SimulatorTimeline::Venue],
+            venue_time_instruments: BTreeSet::from([
+                binance.clone(),
+                bybit.clone(),
+                InstrumentId::from("OKX.BTCUSDTP"),
+            ]),
+        };
+        assert!(timelines.venue_feeds(std::slice::from_ref(&reference)).is_empty());
+        assert_eq!(
+            timelines.venue_feeds(&[bybit.clone(), reference, binance.clone()]),
+            [bybit, binance]
+        );
     }
 
     #[test]
