@@ -324,7 +324,7 @@ def xgboost_to_signal(
                 f"tree {tree_idx} uses categorical splits, which are not supported"
             )
         tree_param = raw_tree.get("tree_param") or {}
-        if int(tree_param.get("size_leaf_vector", 0)) > 0 or raw_tree.get("leaf_vector"):
+        if int(tree_param.get("size_leaf_vector", 0)) > 1 or raw_tree.get("leaf_vector"):
             raise ValueError(
                 f"tree {tree_idx} uses vector leaves, which are not supported"
             )

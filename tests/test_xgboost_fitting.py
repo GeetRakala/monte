@@ -365,6 +365,23 @@ class XgboostFittingTests(unittest.TestCase):
             payload["learner"]["gradient_booster"]["model"]["trees"][0]["leaf_vector"] = [0.1, 0.2]
             xgboost_to_signal(payload, features)
 
+        with self.assertRaisesRegex(ValueError, "vector leaves"):
+            payload = _sample_xgb_json()
+            payload["learner"]["gradient_booster"]["model"]["trees"][0]["tree_param"] = {
+                "size_leaf_vector": "2"
+            }
+            xgboost_to_signal(payload, features)
+
+        # XGBoost 2.1 writes size_leaf_vector="1" for scalar regression trees without leaf_vector.
+        scalar_v21 = _sample_xgb_json()
+        scalar_v21["learner"]["gradient_booster"]["model"]["trees"][0]["tree_param"] = {
+            "size_leaf_vector": "1"
+        }
+        self.assertEqual(
+            xgboost_to_signal(scalar_v21, features),
+            xgboost_to_signal(_sample_xgb_json(), features),
+        )
+
         with self.assertRaisesRegex(ValueError, "gradient_booster"):
             xgboost_to_signal(_sample_xgb_json(booster_name="gblinear"), features)
 
