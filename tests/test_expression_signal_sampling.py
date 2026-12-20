@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -20,7 +21,13 @@ class ExpressionSignalSamplingTests(unittest.TestCase):
         offset = Constant(-1e-12)
         seconds = Expression("mod(s0, 86400)", [offset])
         hour = Expression("floor(s0 / 3600)", [seconds])
-        fields = [seconds, hour, Expression("mod(s0, -86400)", [offset])]
+        # Compare before CSV formatting rounds the last representable second to 86400.
+        expected = Constant(math.nextafter(86400.0, 0.0))
+        fields = [
+            Expression("s0 == s1", [seconds, expected]),
+            hour,
+            Expression("mod(s0, -86400) == s1", [offset, expected]),
+        ]
         start = 1_795_467_540_000_000_000
         with TemporaryDirectory() as tmp:
             output = Path(tmp) / "samples.csv"

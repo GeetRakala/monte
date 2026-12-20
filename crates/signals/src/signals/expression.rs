@@ -250,7 +250,14 @@ impl Expr {
                     if b == 0.0 {
                         None
                     } else {
-                        Some(a.rem_euclid(b))
+                        let remainder = a.rem_euclid(b);
+                        // Adding |b| to a tiny negative remainder can round up to |b|.
+                        // Keep it in the final bucket of the period (e.g. hour 23).
+                        Some(if remainder == b.abs() {
+                            b.abs().next_down()
+                        } else {
+                            remainder
+                        })
                     }
                 }
             },
