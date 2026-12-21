@@ -33,12 +33,11 @@ impl OrderBookExchangeSimulator {
     /// A level venue's book image: each order of ours updates its place in
     /// its own level's queue. Levels without one are not looked at.
     pub(super) fn apply_level_image(&mut self, snapshot: &BookSnapshot) {
-        if self.level_book.feed().is_kraken_futures
+        if matches!(self.queue_model, QueueModel::Levels(_))
             && snapshot.bids.is_empty()
             && snapshot.asks.is_empty()
         {
-            self.level_book = super::LevelBook::new(self.level_book.feed());
-            self.level_book.awaiting_image = true;
+            self.level_book.invalidate();
             for order in self.live_orders.values_mut() {
                 order.level_queue = Some(LevelQueuePosition::OutOfView);
             }
@@ -70,7 +69,9 @@ impl OrderBookExchangeSimulator {
         changes: &[BookUpdate],
         batch: Option<Timestamp>,
     ) {
-        if self.level_book.awaiting_image {
+        if self.level_book.recovering()
+            && super::SourceExchange::from_instrument(&self.instrument).feed_waits_for_a_snapshot()
+        {
             return;
         }
         self.level_book.next_order_sequence = self.next_order_sequence;
@@ -244,60 +245,62 @@ impl OrderBookExchangeSimulator {
         // Binance has printed trades with a zero price and size, which say
         // nothing about the book: taking them at face value would clear
         // every level priced better, which is all of one side.
-        if self.level_book.awaiting_image || !(price > 0.0 && quantity > 0.0) {
+        if self.level_book.awaiting_seed(resting_side) || !(price > 0.0 && quantity > 0.0) {
             return;
         }
         let key = LevelKey::new(resting_side, price);
-        // On a venue whose book can lead its trades, the part of the trade
-        // the book already showed is in the levels and queues as a cancel.
-        let (shown, cutoff) = self
-            .level_book
-            .take_shown_drop(timestamp, key, quantity, batch);
-        // Only the part already shown has a cutoff. The rest can trade
-        // through any order currently resting at a better price.
-        let first = if cutoff.is_some() { shown } else { quantity };
-        let mut filled =
-            self.fill_through_levels(timestamp, resting_side, price, first, cutoff, batch);
-        if quantity - first > QTY_EPSILON {
-            filled += self.fill_through_levels(
-                timestamp,
-                resting_side,
-                price,
-                quantity - first,
-                None,
-                batch,
-            );
-        }
         let book_lead_ns = self.level_book.feed().book_lead_ns;
         let mut at_price = self
             .live_orders
             .iter()
             .filter(|(_, order)| LevelKey::new(order.side, order.price) == key)
-            .map(|(local_order_id, order)| (order.sequence, local_order_id.clone()))
+            .map(|(id, order)| (order.sequence, id.clone(), 0.0))
             .collect::<Vec<_>>();
-        at_price.sort_by_key(|(sequence, _)| *sequence);
-        // Each order's queue is real quantity only, so a trade that reaches
-        // two of ours fills the earlier one first. What the trade filled
-        // through above is not there to fill again.
-        for (_, local_order_id) in at_price {
-            let Some(reached) = self
-                .live_orders
-                .get_mut(&local_order_id)
-                .and_then(|order| order.level_queue.as_mut())
-                .map(|position| position.on_trade(quantity, shown, timestamp, book_lead_ns, batch))
-            else {
-                continue;
-            };
-            filled += self.fill_simulated_order(
-                timestamp,
-                &local_order_id,
-                price,
-                reached.min(quantity) - filled,
-                FillLiquidity::Passive,
-            );
+        at_price.sort_by_key(|(sequence, _, _)| *sequence);
+
+        // Consume reductions oldest first, then match any unexplained volume
+        // against all current orders. Each order participates only from its
+        // first eligible part of the print.
+        let mut remaining = quantity;
+        while remaining > QTY_EPSILON {
+            let (shown, cutoff) = self
+                .level_book
+                .take_shown_drop(timestamp, key, remaining, batch);
+            let part = if cutoff.is_some() { shown } else { remaining };
+            let mut filled =
+                self.fill_through_levels(timestamp, resting_side, price, part, cutoff, batch);
+            for (sequence, id, prior_fills) in &mut at_price {
+                if cutoff.is_some_and(|limit| *sequence >= limit) {
+                    break;
+                }
+                let Some(position) = self
+                    .live_orders
+                    .get_mut(id)
+                    .and_then(|order| order.level_queue.as_mut())
+                else {
+                    continue;
+                };
+                let reached = position.on_trade(part, shown, timestamp, book_lead_ns, batch);
+                // Queue depth counts only real orders. If earlier fills of
+                // ours exceed the volume reaching this order, deduct the
+                // difference from later parts of this same print.
+                let available = reached.min(part) - (*prior_fills + filled);
+                *prior_fills = (-available).max(0.0);
+                filled += self.fill_simulated_order(
+                    timestamp,
+                    id,
+                    price,
+                    available.max(0.0),
+                    FillLiquidity::Passive,
+                );
+            }
+            if cutoff.is_none() {
+                break;
+            }
+            remaining -= shown;
         }
         self.level_book
-            .apply_trade(timestamp, resting_side, price, quantity - shown, batch);
+            .apply_trade(timestamp, resting_side, price, remaining, batch);
     }
 
     /// Walk the pre-fee CLMM tick levels for an IOC swap. The Aggressor's

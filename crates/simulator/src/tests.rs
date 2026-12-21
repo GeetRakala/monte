@@ -2411,6 +2411,243 @@ fn kraken_futures_trade_first_stale_level() {
 }
 
 #[test]
+fn delayed_image_trade_cannot_fill_a_new_better_bid() {
+    let mut sim = level_simulator("UPBIT.BTCKRW");
+    for (t, size) in [(1, 5.), (2, 3.)] {
+        sim.on_book_snapshot(&BookSnapshot::new(
+            t * MS,
+            sim.instrument().clone(),
+            vec![FeedBookLevel::aggregate(100., size)],
+            vec![FeedBookLevel::aggregate(102., 5.)],
+        ));
+    }
+    sim.submit_order(3 * MS, GenericOrder::new("late", Side::Buy, 101., 2.))
+        .unwrap();
+    sim.advance_to(3 * MS);
+    sim.poll_events();
+    level_trade(&mut sim, 32 * MS, Side::Sell, 100., 2.);
+    assert!(filled_quantities(&sim.poll_events()).is_empty());
+    level_trade(&mut sim, 33 * MS, Side::Sell, 100., 1.);
+    assert_eq!(
+        filled_quantities(&sim.poll_events()),
+        vec![("late".into(), 1.)]
+    );
+}
+
+fn bids_at_and_above_print() -> OrderBookExchangeSimulator {
+    let mut sim = level_simulator(COINBASE);
+    level_changes(
+        &mut sim,
+        MS,
+        &[
+            (Side::Buy, 99., 5.),
+            (Side::Buy, 100., 1.),
+            (Side::Sell, 102., 5.),
+        ],
+    );
+    sim.submit_order(2 * MS, GenericOrder::new("at", Side::Buy, 100., 2.))
+        .unwrap();
+    sim.submit_order(2 * MS, GenericOrder::new("better", Side::Buy, 101., 1.))
+        .unwrap();
+    sim.advance_to(2 * MS);
+    sim.poll_events();
+    assert_eq!(ahead(&sim, "at"), Some(1.));
+    sim
+}
+
+#[test]
+fn split_print_shares_volume_between_better_and_at_price_orders() {
+    for size in [2., 3.] {
+        let mut sim = bids_at_and_above_print();
+        level_changes(&mut sim, 3 * MS, &[(Side::Buy, 100., 0.)]);
+        level_trade(&mut sim, 4 * MS, Side::Sell, 100., size);
+        // One unit goes to our better bid and one to the real bid ahead.
+        let mut expected = vec![("better".into(), 1.)];
+        if size == 3. {
+            expected.push(("at".into(), 1.));
+        }
+        assert_eq!(filled_quantities(&sim.poll_events()), expected);
+        assert_eq!(ahead(&sim, "at"), Some(0.));
+    }
+}
+
+#[test]
+fn split_print_is_independent_of_an_unrelated_ask_between_drops() {
+    for extra_ask in [false, true] {
+        let mut sim = bids_at_and_above_print();
+        level_changes(&mut sim, 3 * MS, &[(Side::Buy, 100., 2.)]);
+        level_changes(&mut sim, 4 * MS, &[(Side::Buy, 100., 1.)]);
+        if extra_ask {
+            sim.submit_order(5 * MS, GenericOrder::new("ask", Side::Sell, 103., 1.))
+                .unwrap();
+        }
+        level_changes(&mut sim, 6 * MS, &[(Side::Buy, 100., 0.)]);
+        level_trade(&mut sim, 7 * MS, Side::Sell, 100., 2.);
+        assert_eq!(
+            filled_quantities(&sim.poll_events()),
+            vec![("better".into(), 1.)],
+            "extra_ask={extra_ask}"
+        );
+    }
+}
+
+#[test]
+fn split_print_excludes_volume_from_before_an_order_joined() {
+    let mut sim = level_simulator(COINBASE);
+    level_changes(
+        &mut sim,
+        MS,
+        &[
+            (Side::Buy, 99., 5.),
+            (Side::Buy, 100., 1.),
+            (Side::Sell, 102., 5.),
+        ],
+    );
+    sim.submit_order(2 * MS, GenericOrder::new("better", Side::Buy, 101., 1.))
+        .unwrap();
+    level_changes(&mut sim, 3 * MS, &[(Side::Buy, 100., 0.)]);
+    sim.submit_order(4 * MS, GenericOrder::new("late", Side::Buy, 100., 1.))
+        .unwrap();
+    // The better bid fills from the drop. The later bid can take all
+    // the remaining volume because it joined an empty level.
+    level_trade(&mut sim, 5 * MS, Side::Sell, 100., 2.);
+    assert_eq!(
+        filled_quantities(&sim.poll_events()),
+        vec![("better".into(), 1.), ("late".into(), 1.)]
+    );
+}
+
+#[test]
+fn delayed_drops_keep_their_own_order_cutoffs() {
+    for instrument in [COINBASE, "ATLAS.BTCUSDTP", "KUCOIN.BTCUSDTP"] {
+        let mut sim = level_simulator(instrument);
+        level_changes(
+            &mut sim,
+            MS,
+            &[(Side::Buy, 100., 6.), (Side::Sell, 103., 1.)],
+        );
+        level_changes(&mut sim, 2 * MS, &[(Side::Buy, 100., 4.)]);
+        sim.submit_order(3 * MS, GenericOrder::new("first", Side::Buy, 101., 5.))
+            .unwrap();
+        level_changes(&mut sim, 4 * MS, &[(Side::Buy, 100., 3.)]);
+        sim.submit_order(5 * MS, GenericOrder::new("second", Side::Buy, 102., 5.))
+            .unwrap();
+        sim.advance_to(5 * MS);
+        sim.poll_events();
+        // The first two units predate both orders, the third only the second.
+        // Only the unexplained fourth unit can reach the newer, better bid.
+        level_trade(&mut sim, 6 * MS, Side::Sell, 100., 4.);
+        assert_eq!(
+            filled_quantities(&sim.poll_events()),
+            vec![("first".into(), 1.), ("second".into(), 1.)],
+            "{instrument}"
+        );
+    }
+}
+
+#[test]
+fn a_later_drop_does_not_extend_an_earlier_order_cutoff() {
+    let mut sim = level_simulator("ATLAS.BTCUSDTP");
+    level_changes(
+        &mut sim,
+        MS,
+        &[(Side::Buy, 100., 6.), (Side::Sell, 103., 1.)],
+    );
+    level_changes(&mut sim, 2 * MS, &[(Side::Buy, 100., 4.)]);
+    sim.submit_order(3 * MS, GenericOrder::new("bid", Side::Buy, 101., 2.))
+        .unwrap();
+    level_changes(&mut sim, 12 * MS, &[(Side::Buy, 100., 3.)]);
+    level_trade(&mut sim, 18 * MS, Side::Sell, 100., 1.);
+    assert_eq!(
+        filled_quantities(&sim.poll_events()),
+        vec![("bid".into(), 1.)]
+    );
+}
+
+fn invalidate_level_book(sim: &mut OrderBookExchangeSimulator) {
+    sim.on_book_snapshot(&BookSnapshot::new(
+        3 * MS,
+        sim.instrument().clone(),
+        Vec::<FeedBookLevel>::new(),
+        Vec::<FeedBookLevel>::new(),
+    ));
+}
+
+#[test]
+fn level_gap_suspends_matching_until_a_fresh_image() {
+    for instrument in [
+        "CDC.BTCUSD",
+        "BASED.BTCUSDTP",
+        "TRAVIX.BTCUSDCP",
+        "KUCOIN.BTCUSDTP",
+        "BINANCE.BTCUSDT",
+        "UPBIT.BTCKRW",
+    ] {
+        let mut sim = bid_behind_five(instrument);
+        invalidate_level_book(&mut sim);
+        level_changes(&mut sim, 4 * MS, &[(Side::Sell, 99., 3.)]);
+        level_trade(&mut sim, 5 * MS, Side::Sell, 99., 1.);
+        assert!(
+            filled_quantities(&sim.poll_events()).is_empty(),
+            "{instrument}"
+        );
+        assert_eq!(ahead(&sim, "bid"), None);
+        sim.on_book_snapshot(&BookSnapshot::new(
+            6 * MS,
+            sim.instrument().clone(),
+            vec![FeedBookLevel::aggregate(100., 5.)],
+            vec![FeedBookLevel::aggregate(101., 1.)],
+        ));
+        level_trade(&mut sim, 7 * MS, Side::Sell, 100., 1.);
+        assert_eq!(ahead(&sim, "bid"), Some(4.), "{instrument}");
+        assert!(filled_quantities(&sim.poll_events()).is_empty());
+    }
+}
+
+#[test]
+fn level_gap_can_recover_from_deltas_without_a_periodic_image() {
+    for instrument in ["ATLAS.BTCUSDTP", COINBASE, BYBIT] {
+        let mut sim = bid_behind_five(instrument);
+        invalidate_level_book(&mut sim);
+        level_changes(&mut sim, 4 * MS, &[(Side::Buy, 100., 0.)]);
+        level_trade(&mut sim, 5 * MS, Side::Sell, 99., 1.);
+        assert!(
+            filled_quantities(&sim.poll_events()).is_empty(),
+            "{instrument}"
+        );
+        level_changes(&mut sim, 6 * MS, &[(Side::Sell, 101., 1.)]);
+        level_trade(&mut sim, 7 * MS, Side::Sell, 99., 1.);
+        assert_eq!(ahead(&sim, "bid"), None);
+        level_changes(&mut sim, 8 * MS, &[(Side::Buy, 100., 5.)]);
+        level_trade(&mut sim, 9 * MS, Side::Sell, 100., 1.);
+        assert_eq!(ahead(&sim, "bid"), Some(4.), "{instrument}");
+        assert!(filled_quantities(&sim.poll_events()).is_empty());
+    }
+}
+
+#[test]
+fn an_older_print_does_not_consume_a_later_same_price_reduction() {
+    let mut sim = level_simulator(COINBASE);
+    level_changes(
+        &mut sim,
+        MS,
+        &[(Side::Buy, 100., 6.), (Side::Sell, 101., 1.)],
+    );
+    level_changes(&mut sim, 2 * MS, &[(Side::Buy, 100., 3.)]);
+    sim.submit_order(3 * MS, GenericOrder::new("bid", Side::Buy, 100., 2.))
+        .unwrap();
+    level_changes(&mut sim, 4 * MS, &[(Side::Buy, 100., 6.)]);
+    level_changes(&mut sim, 5 * MS, &[(Side::Buy, 100., 3.)]);
+    // The provisional cancel removes the three units that joined behind us.
+    assert_eq!(ahead(&sim, "bid"), Some(3.));
+    level_trade(&mut sim, 6 * MS, Side::Sell, 100., 3.);
+    assert_eq!(ahead(&sim, "bid"), Some(3.));
+    level_trade(&mut sim, 7 * MS, Side::Sell, 100., 3.);
+    assert_eq!(ahead(&sim, "bid"), Some(0.));
+    assert!(filled_quantities(&sim.poll_events()).is_empty());
+}
+
+#[test]
 fn kraken_futures_reseed() {
     let mut s = kraken_bid_with_five_ahead();
     s.on_book_snapshot(&BookSnapshot::new(
