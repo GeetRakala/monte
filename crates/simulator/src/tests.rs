@@ -382,7 +382,7 @@ fn negative_fill_delta_requires_request_latencies_at_least_lookahead() {
             .validate()
             .unwrap_err()
             .to_string()
-            .contains("submit_latency_to_md_ms")
+            .contains("submit_latency_ms")
     );
     assert!(
         OrderBookExchangeSimulatorConfig::new(5, 4)
@@ -390,16 +390,7 @@ fn negative_fill_delta_requires_request_latencies_at_least_lookahead() {
             .validate()
             .unwrap_err()
             .to_string()
-            .contains("cancel_latency_to_md_ms")
-    );
-    assert!(
-        OrderBookExchangeSimulatorConfig::new(5, 5)
-            .with_modify_latency_to_md_ms(4)
-            .with_fill_delta_vs_md_ms(-5)
-            .validate()
-            .unwrap_err()
-            .to_string()
-            .contains("modify_latency_to_md_ms")
+            .contains("cancel_latency_ms")
     );
     assert!(
         OrderBookExchangeSimulatorConfig::new(5, 5)
@@ -1387,7 +1378,7 @@ fn post_only_replace_that_would_cross_leaves_the_parent_resting() {
 fn cancel_of_the_new_order_before_its_replace_arrives_cancels_both() {
     let mut simulator = OrderBookExchangeSimulator::new(
         "KURU1.MONUSDC",
-        OrderBookExchangeSimulatorConfig::new(0, 1).with_modify_latency_to_md_ms(5),
+        explicit_latencies(5, 0, 1),
     );
     simulator
         .submit_order(
@@ -1397,7 +1388,7 @@ fn cancel_of_the_new_order_before_its_replace_arrives_cancels_both() {
         .unwrap();
     simulator.advance_to(1);
     simulator.poll_order_events();
-    simulator.replace(replace_request(10, 99.5, false)).unwrap();
+    simulator.replace(replace_request(10, 99.5, true)).unwrap();
     simulator
         .cancel_order(
             20,
@@ -2969,11 +2960,10 @@ fn a_book_crossing_itself_fills_nothing() {
 
 /// A simulator for `instrument` with a resting bid `local-1` for 10 at 99,
 /// on a book of a bid at 100 and an ask at 101 where it is a level venue.
-fn resting_bid_on(instrument: &str, modify_latency_to_md_ms: u64) -> OrderBookExchangeSimulator {
+fn resting_bid_on(instrument: &str, alo_ms: u64) -> OrderBookExchangeSimulator {
     let mut simulator = OrderBookExchangeSimulator::new(
         instrument,
-        OrderBookExchangeSimulatorConfig::new(0, 1)
-            .with_modify_latency_to_md_ms(modify_latency_to_md_ms),
+        explicit_latencies(alo_ms, 0, alo_ms.min(1)),
     );
     simulator.on_market_data_update(&MarketDataUpdate::book_snapshot(BookSnapshot::new(
         MS,
@@ -3189,7 +3179,7 @@ fn a_cancel_of_a_pending_replace_chain_cancels_every_order_in_it() {
 fn accepted_replace_drops_pending_cancel_for_parent() {
     let mut simulator = OrderBookExchangeSimulator::new(
         "KURU1.MONUSDC",
-        OrderBookExchangeSimulatorConfig::new(0, 5).with_modify_latency_to_md_ms(1),
+        OrderBookExchangeSimulatorConfig::new(0, 1),
     );
     let parent = InternalOrderId::from("local-1");
     let child = InternalOrderId::from("local-2");
@@ -3199,7 +3189,7 @@ fn accepted_replace_drops_pending_cancel_for_parent() {
     simulator.advance_to(1);
     simulator.poll_order_events();
 
-    // Replace activates at 1ms + 10; cancel on parent would be due at 5ms + 20.
+    // Replace activates at 1ms + 10; cancel on parent would be due at 1ms + 20.
     simulator.replace(replace_request(10, 99.5, false)).unwrap();
     simulator
         .cancel_order(20, GenericCancel::new(parent.clone(), None))
@@ -3231,7 +3221,7 @@ fn rejected_post_only_replace_dropping_parent_clears_pending_cancels_for_both() 
     let instrument = "KURU2.MONUSDC";
     let mut simulator = OrderBookExchangeSimulator::new(
         instrument,
-        OrderBookExchangeSimulatorConfig::new(0, 5).with_modify_latency_to_md_ms(1),
+        OrderBookExchangeSimulatorConfig::new(0, 1),
     );
     let parent = InternalOrderId::from("local-1");
     let child = InternalOrderId::from("local-2");
@@ -3285,7 +3275,7 @@ fn rejected_post_only_replace_dropping_parent_clears_pending_cancels_for_both() 
 fn rejected_post_only_replace_keeping_parent_clears_pending_cancel_for_child() {
     let mut simulator = OrderBookExchangeSimulator::new(
         "KURU1.MONUSDC",
-        OrderBookExchangeSimulatorConfig::new(0, 5).with_modify_latency_to_md_ms(1),
+        OrderBookExchangeSimulatorConfig::new(0, 1),
     );
     let parent = InternalOrderId::from("local-1");
     let child = InternalOrderId::from("local-2");
@@ -3335,7 +3325,7 @@ fn rejected_post_only_replace_keeping_parent_clears_pending_cancel_for_child() {
 fn rejected_replace_with_gone_parent_clears_pending_cancel_for_child() {
     let mut simulator = OrderBookExchangeSimulator::new(
         "KURU1.MONUSDC",
-        OrderBookExchangeSimulatorConfig::new(0, 5).with_modify_latency_to_md_ms(2),
+        OrderBookExchangeSimulatorConfig::new(0, 2),
     );
     let parent = InternalOrderId::from("local-1");
     let child = InternalOrderId::from("local-2");
@@ -3377,7 +3367,7 @@ fn rejected_replace_with_gone_parent_clears_pending_cancel_for_child() {
 fn replaced_order_uses_unified_order_sequence_for_same_price_queue_priority() {
     let mut simulator = OrderBookExchangeSimulator::new(
         "KURU1.MONUSDC",
-        OrderBookExchangeSimulatorConfig::new(5, 1).with_modify_latency_to_md_ms(1),
+        OrderBookExchangeSimulatorConfig::new(5, 1),
     );
     let parent = InternalOrderId::from("parent");
     let replaced = InternalOrderId::from("replaced");
@@ -3403,7 +3393,7 @@ fn replaced_order_uses_unified_order_sequence_for_same_price_queue_priority() {
         simulator.poll_order_events();
     }
 
-    // Replace parent into 100.0 (activates at 51ms), then submit `later` at 100.0 (activates at 55ms).
+    // Both reach 100.0 at 55 ms. The earlier replace must have priority.
     simulator
         .replace_order(
             50 * MS,
@@ -3578,6 +3568,123 @@ fn clmm_ioc_degrosses_fee_and_resting_limit_fills_without_queue_ahead() {
 }
 
 #[test]
+fn only_shared_latency_adds_lighter_speed_bumps() {
+    let premium = Some(LighterAccountType::Premium);
+    let base = OrderBookExchangeSimulatorConfig::new(12, 12);
+    assert_eq!(base.submit_latency_ns(true, premium), 12 * MS);
+    assert_eq!(base.submit_latency_ns(false, premium), 152 * MS);
+    assert_eq!(base.cancel_latency_ns(premium), 12 * MS);
+    assert_eq!(base.submit_latency_ns(false, None), 12 * MS);
+    let explicit = explicit_latencies(12, 312, 12);
+    for tier in [LighterAccountType::Standard, LighterAccountType::Plus] {
+        assert_eq!(base.cancel_latency_ns(Some(tier)), 312 * MS);
+        assert_eq!(explicit.cancel_latency_ns(Some(tier)), 12 * MS);
+        assert_eq!(explicit.submit_latency_ns(false, Some(tier)), 312 * MS);
+    }
+}
+
+fn explicit_latencies(alo_ms: u64, non_alo_ms: u64, cancel_ms: u64) -> OrderBookExchangeSimulatorConfig {
+    OrderBookExchangeSimulatorConfig::with_latencies(
+        SubmitLatency::Explicit { alo_ms, non_alo_ms }, cancel_ms,
+    )
+}
+
+#[test]
+fn request_totals_distinguish_alo_non_alo_and_cancel_on_both_clocks() {
+    let instrument = "QFEX.AAPLUSDP";
+    let config = explicit_latencies(5, 505, 3);
+    for config in [config, config.on_venue_time(0)] {
+        let mut sim = OrderBookExchangeSimulator::new(instrument, config);
+        sim.on_book_snapshot(&BookSnapshot::new(
+            0,
+            instrument,
+            vec![FeedBookLevel::aggregate(99.0, 1.0)],
+            vec![FeedBookLevel::aggregate(101.0, 1.0)],
+        ));
+        for (id, post_only) in [("regular", false), ("alo", true)] {
+            sim.submit(SubmitOrderRequest {
+                timestamp: MS,
+                post_only,
+                ..submit_request(id, instrument, Side::Buy)
+            })
+            .unwrap();
+        }
+        sim.advance_to(6 * MS);
+        assert!(matches!(sim.poll_order_events().as_slice(),
+            [OrderEvent::Accepted { internal_order_id, timestamp, .. }]
+                if *internal_order_id == InternalOrderId::from("alo") && *timestamp == 6 * MS));
+        let cancel = sim
+            .cancel_generic(7 * MS, GenericCancel::new("alo", None))
+            .unwrap();
+        assert_eq!(cancel.visible_timestamp, 10 * MS);
+        sim.advance_to(505 * MS);
+        assert_eq!(sim.poll_order_events(), vec![canceled("alo", 10 * MS)]);
+        sim.advance_to(506 * MS);
+        assert!(sim.live_order(&InternalOrderId::from("regular")).is_some());
+    }
+}
+
+#[test]
+fn a_faster_alo_modify_waits_for_its_non_alo_parent() {
+    let instrument = "HYPERLIQUID.MONUSDCP";
+    let config = explicit_latencies(1, 5, 2);
+    let mut sim = OrderBookExchangeSimulator::new(instrument, config);
+    sim.on_book_snapshot(&BookSnapshot::new(
+        0,
+        instrument,
+        vec![FeedBookLevel::aggregate(99.0, 1.0)],
+        vec![FeedBookLevel::aggregate(101.0, 1.0)],
+    ));
+    sim.submit_order(0, GenericOrder::new("one", Side::Buy, 99.0, 10.0))
+        .unwrap();
+    sim.advance_to(5 * MS);
+    sim.poll_order_events();
+    let mut first = replace_on(instrument, 10 * MS, "one", "two", 99.5);
+    first.submit.post_only = false;
+    sim.replace(first).unwrap();
+    sim.replace(replace_on(instrument, 11 * MS, "two", "three", 99.4))
+        .unwrap();
+    sim.advance_to(14 * MS);
+    assert!(sim.poll_order_events().is_empty());
+    sim.advance_to(15 * MS);
+    assert!(sim.live_order(&InternalOrderId::from("three")).is_some());
+}
+
+#[test]
+fn modify_uses_the_slower_effective_submit_or_cancel_delay() {
+    let explicit = explicit_latencies(3, 50, 10);
+    for tier in [None, Some(LighterAccountType::Standard)] {
+        assert_eq!(explicit.modify_latency_ns(true, tier), 10 * MS);
+        assert_eq!(explicit.modify_latency_ns(false, tier), 50 * MS);
+    }
+
+    let shared = OrderBookExchangeSimulatorConfig::new(12, 5);
+    let premium = Some(LighterAccountType::Premium);
+    let standard = Some(LighterAccountType::Standard);
+    assert_eq!(shared.modify_latency_ns(true, None), 12 * MS);
+    assert_eq!(shared.modify_latency_ns(false, None), 12 * MS);
+    assert_eq!(shared.modify_latency_ns(true, premium), 12 * MS);
+    assert_eq!(shared.modify_latency_ns(false, premium), 152 * MS);
+    assert_eq!(shared.modify_latency_ns(true, standard), 305 * MS);
+    assert_eq!(shared.modify_latency_ns(false, standard), 312 * MS);
+    // Apply the speed bump before comparing the two delays.
+    let slow_cancel = OrderBookExchangeSimulatorConfig::new(12, 200);
+    assert_eq!(slow_cancel.modify_latency_ns(false, premium), 200 * MS);
+}
+
+#[test]
+fn request_totals_validate_lookahead() {
+    for (alo, non_alo, field) in [
+        (3, 4, "alo_submit_latency_ms"),
+        (4, 3, "non_alo_submit_latency_ms"),
+    ] {
+        let config = explicit_latencies(alo, non_alo, 4)
+            .with_fill_delta_vs_md_ms(-4);
+        assert!(config.validate().unwrap_err().to_string().contains(field));
+    }
+}
+
+#[test]
 fn lighter_premium_defaults_apply_140ms_taker_speed_bump_and_fifo_blocking() {
     check_lighter_cancel_timing(false);
 }
@@ -3639,13 +3746,22 @@ fn lighter_split_keys_pending_taker_gtc_cancel_waits_for_placement() {
 }
 
 fn check_lighter_cancel_timing(split_maker_taker: bool) {
+    for config in [
+        OrderBookExchangeSimulatorConfig::new(50, 50),
+        explicit_latencies(50, 190, 50),
+    ] {
+        check_lighter_config_timing(split_maker_taker, config);
+    }
+}
+
+fn check_lighter_config_timing(split_maker_taker: bool, config: OrderBookExchangeSimulatorConfig) {
     const MS: u64 = 1_000_000;
     let instrument = InstrumentId::from("LIGHTER.BTCUSDCP");
     let mut simulator = OrderBookExchangeSimulator::new(
         instrument.clone(),
         OrderBookExchangeSimulatorConfig {
             split_maker_taker,
-            ..OrderBookExchangeSimulatorConfig::new(50, 50)
+            ..config
         },
     );
     simulator.on_book_snapshot(&BookSnapshot {
