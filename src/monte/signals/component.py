@@ -891,7 +891,7 @@ class TreeEnsemble(Signal):
         base_margin: int | float = 0.0,
         link: str = "identity",
         allow_missing: bool = False,
-        clock: Signal | Mapping[str, Any] | None = None,
+        clock: Signal | None = None,
     ) -> None:
         if isinstance(base_margin, bool) or not isinstance(base_margin, int | float):
             raise ValueError("base_margin must be a finite number")
@@ -920,6 +920,8 @@ class TreeEnsemble(Signal):
         if allow_missing:
             params["allow_missing"] = True
         if clock is not None:
+            if not isinstance(clock, Signal):
+                raise TypeError("clock must be a Signal or None")
             params["clock"] = clock
         super().__init__(name="TreeEnsemble", params=params)
 
