@@ -23,6 +23,7 @@ weights are stored in `f32` and summed into `base_margin` in `f64`.
 | `base_margin` | `int \| float` | `0.0` | Finite offset added in raw margin space before `link`. |
 | `link` | `str` | `"identity"` | One of `"identity"`, `"logistic"`, or `"exp"`. |
 | `allow_missing` | `bool` | `False` | When `False`, any invalid or non-finite input makes the output invalid. When `True`, invalid or non-finite inputs are treated as missing and follow `default_left`. |
+| `clock` | `Signal \| None` | `None` | Optional clock Signal (for example, `TimeClock`). When set, the ensemble evaluates only when `clock` is active and holds its last output between ticks. |
 
 ## Behavior And Validity
 
@@ -61,6 +62,7 @@ valuation = baseline + delta_signal
 - **`prune_unused_features=True`** (default): drops input Signals never split on
   so the runtime only subscribes to active features.
 - **`allow_missing=False`** (default): forwarded to `TreeEnsemble`.
+- **`clock=None`** (default): optional clock Signal forwarded to `TreeEnsemble`.
 - **`output_margin=False`** (default): when `True`, emits raw margin before the
   objective's link function (matching `booster.predict(..., output_margin=True)`).
 - **`iteration_range=None`** (default): when `None` and the model was fit with
